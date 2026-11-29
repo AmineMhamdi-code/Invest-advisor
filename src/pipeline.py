@@ -5,7 +5,8 @@ The ONLY module that talks to yfinance and to `model_store`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
@@ -14,9 +15,9 @@ import yfinance as yf
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score
 
-from src import model_store
+from src import model_store, validator
 from src.finder import Asset
-from src.validator import ValidationResult
+from src.validator import ValidationResult, compute_quantity
 
 # --- Parameters ------------------------------------------------------------
 MODEL_MAX_AGE_DAYS: int = 7          # RG10
@@ -276,6 +277,7 @@ def get_or_train(
     asset: Asset,
     force: bool = False,
     on_progress: ProgressCallback | None = None,
+    models_dir: Path | None = None,
 ) -> AssetPrediction:
     """Core lifecycle for one asset (EF8, EF15, EF16, EF17; RG10-RG12, RG15).
 
@@ -289,20 +291,123 @@ def get_or_train(
     4. When force=True and the network fails, keep the old model files untouched (do not delete first).
     Raise DataUnavailableError if data cannot be obtained.
     """
-    raise NotImplementedError
+    model: Any = None
+    accuracy: float = 0.0
+    baseline: float = 0.0
+    trained_at: datetime | None = None
+    from_cache: bool = False
+    save_failed: bool = False
+
+    if not force:
+        loaded = model_store.load(asset.symbol, models_dir=models_dir)
+        if loaded is not None:
+            loaded_model, meta = loaded
+            if model_store.is_valid(meta, FEATURE_COLUMNS, MODEL_MAX_AGE_DAYS):
+                model = loaded_model
+                accuracy = meta.accuracy
+                baseline = meta.baseline
+                from_cache = True
+                try:
+                    trained_at_dt = datetime.fromisoformat(meta.trained_at)
+                    if trained_at_dt.tzinfo is None:
+                        trained_at_dt = trained_at_dt.replace(tzinfo=timezone.utc)
+                    trained_at = trained_at_dt
+                except Exception:
+                    trained_at = datetime.now(timezone.utc)
+
+                if on_progress:
+                    on_progress(asset.symbol, "loading")
+
+    if model is None:
+        if on_progress:
+            on_progress(asset.symbol, "training")
+
+        df_train = fetch_history(asset.symbol, TRAIN_PERIOD)
+        model, metrics = train(df_train)
+        accuracy = metrics["accuracy"]
+        baseline = metrics["baseline"]
+        now_utc = datetime.now(timezone.utc)
+        trained_at = now_utc
+
+        last_dt = df_train.index[-1]
+        if hasattr(last_dt, "strftime"):
+            data_end_date = last_dt.strftime("%Y-%m-%d")
+        else:
+            data_end_date = str(last_dt)[:10]
+
+        meta = model_store.ModelMeta(
+            symbol=asset.symbol,
+            trained_at=now_utc.isoformat(),
+            data_end_date=data_end_date,
+            sklearn_version=model_store.current_sklearn_version(),
+            features=list(FEATURE_COLUMNS),
+            accuracy=accuracy,
+            baseline=baseline,
+            random_state=RANDOM_STATE,
+        )
+
+        saved = model_store.save(asset.symbol, model, meta, models_dir=models_dir)
+        save_failed = not saved
+        from_cache = False
+
+    if on_progress:
+        on_progress(asset.symbol, "predicting")
+
+    df_recent = fetch_history(asset.symbol, RECENT_PERIOD)
+    direction, prob_up, last_price = predict(model, df_recent)
+
+    if trained_at is None:
+        trained_at = datetime.now(timezone.utc)
+
+    return AssetPrediction(
+        asset=asset,
+        direction=direction,
+        prob_up=prob_up,
+        last_price=last_price,
+        model_accuracy=accuracy,
+        baseline_accuracy=baseline,
+        trained_at=trained_at,
+        from_cache=from_cache,
+        save_failed=save_failed,
+    )
 
 
 def run(
     assets: list[Asset],
     force: bool = False,
     on_progress: ProgressCallback | None = None,
+    models_dir: Path | None = None,
 ) -> PipelineReport:
     """Analyse all assets; one failing asset never stops the others (EF12).
 
     Assets raising DataUnavailableError go to `report.skipped` with a French reason.
     Predictions are sorted by prob_up descending (RG8). Count reused vs trained.
     """
-    raise NotImplementedError
+    report = PipelineReport()
+    for asset in assets:
+        try:
+            pred = get_or_train(
+                asset,
+                force=force,
+                on_progress=on_progress,
+                models_dir=models_dir,
+            )
+            report.predictions.append(pred)
+            if pred.from_cache:
+                report.n_reused += 1
+            else:
+                report.n_trained += 1
+        except DataUnavailableError as exc:
+            if on_progress:
+                on_progress(asset.symbol, "skipped")
+            report.skipped.append((asset, f"Données indisponibles : {exc}"))
+        except Exception as exc:
+            if on_progress:
+                on_progress(asset.symbol, "skipped")
+            report.skipped.append((asset, f"Erreur lors du traitement : {exc}"))
+
+    report.predictions.sort(key=lambda p: p.prob_up, reverse=True)
+    return report
 
 
 def build_recommendation(report: PipelineReport, validation: ValidationResult) -> Recommendation:
@@ -311,4 +416,33 @@ def build_recommendation(report: PipelineReport, validation: ValidationResult) -
     quantity = validator.compute_quantity(validation.net_budget, best.last_price, best.asset.fractional).
     If nothing is predicted UP -> best=None, quantity=0.0, amount_invested=0.0.
     """
-    raise NotImplementedError
+    best: AssetPrediction | None = next(
+        (p for p in report.predictions if p.direction == "UP"),
+        None,
+    )
+
+    if best is None:
+        return Recommendation(
+            best=None,
+            quantity=0.0,
+            amount_invested=0.0,
+            ranking=list(report.predictions),
+        )
+
+    if best.last_price > 0.0 and validation.net_budget > 0.0:
+        quantity = compute_quantity(
+            validation.net_budget,
+            best.last_price,
+            best.asset.fractional,
+        )
+    else:
+        quantity = 0.0
+
+    amount_invested = quantity * best.last_price
+
+    return Recommendation(
+        best=best,
+        quantity=quantity,
+        amount_invested=amount_invested,
+        ranking=list(report.predictions),
+    )

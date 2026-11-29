@@ -28,7 +28,7 @@ Stubs with full signatures and docstrings already exist in `src/` and `app.py`. 
 **Prompt:**
 > In `src/pipeline.py`, implement `fetch_history`, `build_features`, `train`, `predict` following the docstrings (EF6, EF7, EF8, RG6, RG7, ENF4). `fetch_history` is the only function that calls yfinance and must raise `DataUnavailableError` on network errors/empty data (EF12). Then write `tests/test_pipeline.py` that works OFFLINE with a synthetic price DataFrame (random walk, 600 rows) and checks: feature columns/order, no NaN in training features, target has no leakage (last 5 rows dropped), the split is chronological, `train` returns accuracy and baseline in [0, 1], `predict` returns a valid direction and probability. Do not call the network in tests.
 
-## [ ] Phase 5 — `src/pipeline.py` lifecycle
+## [x] Phase 5 — `src/pipeline.py` lifecycle
 **Prompt:**
 > Implement `get_or_train`, `run` and `build_recommendation` in `src/pipeline.py` (EF8, EF15, EF16, EF17, EF12; RG8, RG10, RG11, RG12, RG15, RG4, RG5). Reuse a model only if `model_store.is_valid(...)`; otherwise train and save; ALWAYS download recent data and predict on its last row; if `force` and the network fails keep old models; one failing asset must not stop the others. Add offline tests in `tests/test_pipeline.py` by monkeypatching `fetch_history` and using a temp models dir: (1) first run trains & saves, second run reuses (`from_cache=True`, no training call), (2) expired model is retrained, (3) corrupt file is retrained silently, (4) unwritable models dir sets `save_failed=True` but still returns a prediction, (5) an asset with no data is skipped and reported, (6) no UP prediction → `best=None`.
 

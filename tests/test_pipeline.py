@@ -1,8 +1,8 @@
-"""Unit tests for src/pipeline.py building blocks (EF6, EF7, EF8, RG6, RG7, ENF4).
+"""Unit tests for src/pipeline.py building blocks and lifecycle (EF6-EF8, EF12, EF15-EF17; RG4-RG8, RG10-RG12, RG15, ENF4).
 
 All tests run completely OFFLINE without any network calls.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -11,18 +11,28 @@ import pytest
 from sklearn.ensemble import RandomForestClassifier
 
 from src import pipeline
+from src.finder import Asset
+from src.model_store import ModelMeta
 from src.pipeline import (
     FEATURE_COLUMNS,
     HORIZON_DAYS,
+    MODEL_MAX_AGE_DAYS,
     RANDOM_STATE,
     SMA_LONG,
     TRAIN_FRACTION,
+    AssetPrediction,
     DataUnavailableError,
+    PipelineReport,
+    Recommendation,
     build_features,
+    build_recommendation,
     fetch_history,
+    get_or_train,
     predict,
+    run,
     train,
 )
+from src.validator import ValidationResult
 
 
 @pytest.fixture
@@ -268,3 +278,259 @@ def test_fetch_history_raises_on_too_few_rows(monkeypatch, synthetic_prices):
     fetch_history.clear()
     with pytest.raises(DataUnavailableError, match="Too few rows"):
         fetch_history("SHORT_SYM", "2y")
+
+
+# --- Phase 5: Lifecycle & Recommendation tests (OFFLINE) --------------------
+
+def test_lifecycle_first_run_trains_second_run_reuses(monkeypatch, tmp_path, synthetic_prices):
+    """(1) First run trains & saves, second run reuses (from_cache=True, no training call)."""
+    asset = Asset(symbol="AAPL", name="Apple Inc.", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    train_calls = 0
+    orig_train = pipeline.train
+
+    def spy_train(df):
+        nonlocal train_calls
+        train_calls += 1
+        return orig_train(df)
+
+    monkeypatch.setattr(pipeline, "train", spy_train)
+
+    # 1. First run: trains and saves
+    pred1 = get_or_train(asset, models_dir=tmp_path)
+    assert pred1.from_cache is False
+    assert pred1.save_failed is False
+    assert train_calls == 1
+    assert (tmp_path / "AAPL.joblib").exists()
+    assert (tmp_path / "AAPL.json").exists()
+    assert pred1.direction in ("UP", "DOWN")
+    assert pred1.last_price == pytest.approx(float(synthetic_prices["Close"].iloc[-1]))
+
+    # 2. Second run: reuses existing model from disk without calling train()
+    pred2 = get_or_train(asset, models_dir=tmp_path)
+    assert pred2.from_cache is True
+    assert pred2.save_failed is False
+    assert train_calls == 1  # No additional train call!
+    assert pred2.model_accuracy == pred1.model_accuracy
+    assert pred2.baseline_accuracy == pred1.baseline_accuracy
+    assert pred2.direction == pred1.direction
+    assert pred2.prob_up == pred1.prob_up
+
+    # 3. Test through run() as well: report counts reused vs trained
+    report = run([asset], models_dir=tmp_path)
+    assert report.n_reused == 1
+    assert report.n_trained == 0
+    assert len(report.predictions) == 1
+    assert report.predictions[0].from_cache is True
+
+
+def test_lifecycle_expired_model_is_retrained(monkeypatch, tmp_path, synthetic_prices):
+    """(2) Expired model (> MODEL_MAX_AGE_DAYS) is retrained automatically (RG10)."""
+    asset = Asset(symbol="MSFT", name="Microsoft", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    # Train and save a model with an old timestamp (10 days ago)
+    old_date = datetime.now(timezone.utc) - timedelta(days=MODEL_MAX_AGE_DAYS + 3)
+    feat_df = build_features(synthetic_prices, with_target=True)
+    trained_model, metrics = train(feat_df)
+    old_meta = ModelMeta(
+        symbol=asset.symbol,
+        trained_at=old_date.isoformat(),
+        data_end_date="2026-11-15",
+        sklearn_version=pipeline.model_store.current_sklearn_version(),
+        features=list(FEATURE_COLUMNS),
+        accuracy=metrics["accuracy"],
+        baseline=metrics["baseline"],
+    )
+    pipeline.model_store.save(asset.symbol, trained_model, old_meta, models_dir=tmp_path)
+
+    # get_or_train must detect expiry and retrain
+    pred = get_or_train(asset, models_dir=tmp_path)
+    assert pred.from_cache is False
+
+    # Check updated metadata on disk
+    loaded = pipeline.model_store.load(asset.symbol, models_dir=tmp_path)
+    assert loaded is not None
+    _, fresh_meta = loaded
+    fresh_dt = datetime.fromisoformat(fresh_meta.trained_at)
+    if fresh_dt.tzinfo is None:
+        fresh_dt = fresh_dt.replace(tzinfo=timezone.utc)
+    assert (datetime.now(timezone.utc) - fresh_dt).total_seconds() < 60
+
+
+def test_lifecycle_corrupt_file_is_retrained_silently(monkeypatch, tmp_path, synthetic_prices):
+    """(3) Corrupt model or metadata file is retrained silently without raising (EF17)."""
+    asset = Asset(symbol="GOOGL", name="Alphabet", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    # Write corrupted files on disk
+    (tmp_path / "GOOGL.joblib").write_bytes(b"corrupt joblib content")
+    (tmp_path / "GOOGL.json").write_text("{invalid json", encoding="utf-8")
+
+    # get_or_train must succeed by retraining
+    pred = get_or_train(asset, models_dir=tmp_path)
+    assert pred.from_cache is False
+    assert pred.save_failed is False
+    assert pred.direction in ("UP", "DOWN")
+
+    # Files on disk must now be valid
+    loaded = pipeline.model_store.load(asset.symbol, models_dir=tmp_path)
+    assert loaded is not None
+
+
+def test_lifecycle_unwritable_models_dir_sets_save_failed(monkeypatch, tmp_path, synthetic_prices):
+    """(4) Unwritable models dir sets save_failed=True but returns prediction (RG15)."""
+    asset = Asset(symbol="AMZN", name="Amazon", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    # Simulate save failure (e.g. read-only filesystem or OS permission error)
+    monkeypatch.setattr(pipeline.model_store, "save", lambda *args, **kwargs: False)
+
+    pred = get_or_train(asset, models_dir=tmp_path)
+    assert pred.save_failed is True
+    assert pred.from_cache is False
+    assert pred.direction in ("UP", "DOWN")
+    assert 0.0 <= pred.prob_up <= 1.0
+    assert pred.last_price > 0.0
+
+
+def test_run_asset_with_no_data_is_skipped_and_reported(monkeypatch, tmp_path, synthetic_prices):
+    """(5) An asset with no data is skipped and reported in report.skipped (EF12)."""
+    good_asset = Asset(symbol="GOOD", name="Good Asset", asset_type="stocks", fractional=False)
+    bad_asset = Asset(symbol="BAD", name="Bad Asset", asset_type="stocks", fractional=False)
+
+    def mock_fetch(symbol: str, period: str) -> pd.DataFrame:
+        if symbol == "BAD":
+            raise DataUnavailableError("Yahoo Finance unreachable or empty")
+        return synthetic_prices
+
+    monkeypatch.setattr(pipeline, "fetch_history", mock_fetch)
+
+    report = run([good_asset, bad_asset], models_dir=tmp_path)
+    assert len(report.predictions) == 1
+    assert report.predictions[0].asset == good_asset
+    assert report.n_trained == 1
+    assert len(report.skipped) == 1
+    assert report.skipped[0][0] == bad_asset
+    assert "Données indisponibles" in report.skipped[0][1]
+
+
+def test_build_recommendation_no_up_prediction(monkeypatch, tmp_path, synthetic_prices):
+    """(6) When no asset is predicted UP, recommendation best=None and quantities are 0 (RG8)."""
+    asset1 = Asset(symbol="SYM1", name="Symbol 1", asset_type="stocks", fractional=False)
+    asset2 = Asset(symbol="SYM2", name="Symbol 2", asset_type="stocks", fractional=False)
+
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+    # Predict DOWN for all assets
+    monkeypatch.setattr(pipeline, "predict", lambda model, df: ("DOWN", 0.30, 100.0))
+
+    report = run([asset1, asset2], models_dir=tmp_path)
+    val = ValidationResult(
+        is_valid=True,
+        fees_usd=1.10,
+        fees_pct=1.1,
+        net_budget=98.90,
+        risk_level="FAIBLE",
+        message="Budget valide.",
+    )
+
+    rec = build_recommendation(report, val)
+    assert rec.best is None
+    assert rec.quantity == 0.0
+    assert rec.amount_invested == 0.0
+    assert len(rec.ranking) == 2
+
+
+def test_force_retrain_keeps_old_model_when_network_fails(monkeypatch, tmp_path, synthetic_prices):
+    """RG12/EF19: force=True with network failure keeps old model files untouched."""
+    asset = Asset(symbol="KEEP", name="Keep Asset", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    # Initial training succeeds
+    pred1 = get_or_train(asset, models_dir=tmp_path)
+    assert pred1.from_cache is False
+    joblib_bytes = (tmp_path / f"{asset.symbol}.joblib").read_bytes()
+    json_text = (tmp_path / f"{asset.symbol}.json").read_text(encoding="utf-8")
+
+    # Network fails during forced retrain
+    def failing_fetch(symbol: str, period: str) -> pd.DataFrame:
+        raise DataUnavailableError("Network timeout during force retrain")
+
+    monkeypatch.setattr(pipeline, "fetch_history", failing_fetch)
+
+    with pytest.raises(DataUnavailableError):
+        get_or_train(asset, force=True, models_dir=tmp_path)
+
+    # Check files remain on disk intact
+    assert (tmp_path / f"{asset.symbol}.joblib").read_bytes() == joblib_bytes
+    assert (tmp_path / f"{asset.symbol}.json").read_text(encoding="utf-8") == json_text
+
+
+def test_progress_callback_receives_expected_statuses(monkeypatch, tmp_path, synthetic_prices):
+    """ENF2: ProgressCallback receives status transitions (training, loading, predicting, skipped)."""
+    asset = Asset(symbol="PROG", name="Progress Asset", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    events: list[tuple[str, str]] = []
+
+    def on_prog(sym: str, status: str) -> None:
+        events.append((sym, status))
+
+    # 1. First run: training then predicting
+    run([asset], on_progress=on_prog, models_dir=tmp_path)
+    assert (asset.symbol, "training") in events
+    assert (asset.symbol, "predicting") in events
+
+    # 2. Second run: loading then predicting
+    events.clear()
+    run([asset], on_progress=on_prog, models_dir=tmp_path)
+    assert (asset.symbol, "loading") in events
+    assert (asset.symbol, "predicting") in events
+
+    # 3. Skipped asset: skipped
+    events.clear()
+    fail_asset = Asset(symbol="ERR", name="Error Asset", asset_type="stocks", fractional=False)
+
+    def failing_fetch(sym: str, period: str) -> pd.DataFrame:
+        raise DataUnavailableError("Fetch failed")
+
+    monkeypatch.setattr(pipeline, "fetch_history", failing_fetch)
+    run([fail_asset], on_progress=on_prog, models_dir=tmp_path)
+    assert (fail_asset.symbol, "skipped") in events
+
+
+def test_build_recommendation_sizing_stocks_vs_crypto(monkeypatch, tmp_path, synthetic_prices):
+    """RG4, RG5, EF10: stocks quantity rounded down to integer, crypto fractional."""
+    stock = Asset(symbol="STK", name="Stock Asset", asset_type="stocks", fractional=False)
+    crypto = Asset(symbol="BTC", name="Bitcoin", asset_type="crypto", fractional=True)
+
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+    # Mock predict: UP with price 100.0 USD
+    monkeypatch.setattr(pipeline, "predict", lambda model, df: ("UP", 0.85, 100.0))
+
+    val = ValidationResult(
+        is_valid=True,
+        fees_usd=1.25,
+        fees_pct=0.5,
+        net_budget=250.0,
+        risk_level="FAIBLE",
+        message="Budget valide.",
+    )
+
+    # 1. Stock: fractional=False -> floor(250 / 100) = 2.0 shares, amount = 200.0
+    report_stock = run([stock], models_dir=tmp_path)
+    rec_stock = build_recommendation(report_stock, val)
+    assert rec_stock.best is not None
+    assert rec_stock.best.asset == stock
+    assert rec_stock.quantity == 2.0
+    assert rec_stock.amount_invested == 200.0
+
+    # 2. Crypto: fractional=True -> 250 / 100 = 2.5 units, amount = 250.0
+    report_crypto = run([crypto], models_dir=tmp_path)
+    rec_crypto = build_recommendation(report_crypto, val)
+    assert rec_crypto.best is not None
+    assert rec_crypto.best.asset == crypto
+    assert rec_crypto.quantity == 2.5
+    assert rec_crypto.amount_invested == 250.0
+
