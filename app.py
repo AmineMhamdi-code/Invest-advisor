@@ -5,9 +5,63 @@ State (budget, choices, results) lives in st.session_state only (ENF1).
 """
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
-# TODO: import from src.validator, src.finder, src.pipeline (no yfinance / joblib import here!)
+from src import finder, pipeline, validator
+from src.validator import ASSET_CRYPTO, ASSET_STOCKS, UserInput
+
+
+def execute_pipeline(
+    asset_type: str,
+    val_result: validator.ValidationResult,
+    force: bool = False,
+) -> None:
+    """Run the analysis pipeline with a progress bar (ENF2, EF8, EF12, EF15, EF16)."""
+    assets = finder.get_assets(asset_type)
+    total_assets = len(assets)
+    completed_assets = 0
+    seen_symbols: set[str] = set()
+
+    progress_bar = st.progress(0.0)
+    status_text = st.empty()
+
+    def on_progress(symbol: str, status: str) -> None:
+        nonlocal completed_assets
+        if status == "loading":
+            status_text.info(f"Chargement du modèle : {symbol}…")
+        elif status == "training":
+            status_text.info(f"Entraînement du modèle : {symbol}…")
+        elif status == "predicting":
+            status_text.info(f"Calcul des prédictions : {symbol}…")
+        elif status == "skipped":
+            status_text.warning(f"Données indisponibles pour {symbol}, actif ignoré.")
+
+        if status in ("predicting", "skipped") and symbol not in seen_symbols:
+            seen_symbols.add(symbol)
+            completed_assets += 1
+            progress_bar.progress(min(completed_assets / total_assets, 1.0))
+
+    report = pipeline.run(assets, force=force, on_progress=on_progress)
+    recommendation = pipeline.build_recommendation(report, val_result)
+
+    progress_bar.empty()
+    status_text.empty()
+
+    st.session_state["report"] = report
+    st.session_state["recommendation"] = recommendation
+
+
+def render_disclaimer() -> None:
+    """Render footer disclaimer (EF13)."""
+    st.divider()
+    st.caption("**Avertissement : prédictions indicatives, sans garantie.**")
+    st.caption(
+        "Cette application est un outil pédagogique. Les prédictions issues d'un modèle entraîné "
+        "sur des données historiques ne garantissent aucun résultat futur et ne constituent pas "
+        "un conseil en investissement. Réutiliser un modèle sauvegardé économise des ressources "
+        "mais ne le rend pas plus fiable : son accuracy correspond à la date de son entraînement."
+    )
 
 
 def main() -> None:
@@ -15,7 +69,165 @@ def main() -> None:
     st.set_page_config(page_title="Aide à la décision d'investissement", layout="wide")
     st.title("Aide à la décision d'investissement")
     st.caption("Outil pédagogique, pas un conseil financier")
-    raise NotImplementedError("Implemented in BUILD_PLAN phase 6")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        asset_type_label = st.radio(
+            "Type d'actif",
+            options=["Actions", "Cryptomonnaies"],
+            horizontal=True,
+        )
+    with col2:
+        budget_usd = st.number_input(
+            "Budget (USD)",
+            min_value=0.0,
+            value=100.00,
+            step=10.0,
+            format="%.2f",
+        )
+
+    asset_type = ASSET_STOCKS if asset_type_label == "Actions" else ASSET_CRYPTO
+
+    analyze_clicked = st.button("Analyser mon budget", type="primary")
+
+    if analyze_clicked:
+        inp = UserInput(asset_type=asset_type, budget_usd=float(budget_usd))
+        val_result = validator.validate(inp)
+        st.session_state["val_result"] = val_result
+        st.session_state["analyzed_type"] = asset_type
+        if val_result.is_valid:
+            execute_pipeline(asset_type, val_result, force=False)
+        else:
+            st.session_state.pop("report", None)
+            st.session_state.pop("recommendation", None)
+
+    # Display results if matching the currently selected asset type
+    if "val_result" in st.session_state and st.session_state.get("analyzed_type") == asset_type:
+        val_result = st.session_state["val_result"]
+
+        if not val_result.is_valid:
+            st.error(val_result.message)
+            render_disclaimer()
+            return
+
+        # Validation summary box (mockup 4.2)
+        fees_str = f"{val_result.fees_usd:.2f}".replace(".", ",")
+        pct_str = f"{val_result.fees_pct:.1f}".replace(".", ",")
+        net_str = f"{val_result.net_budget:.2f}".replace(".", ",")
+
+        val_details = (
+            f"Frais estimés : {fees_str} USD ({pct_str} % du budget) &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"Budget net : {net_str} USD &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"Risque : {val_result.risk_level}"
+        )
+        if val_result.risk_level == validator.RISK_HIGH:
+            st.warning(f"**{val_result.message}**\n\n{val_details}")
+        else:
+            st.success(f"**Budget valide**\n\n{val_details}")
+
+        if "report" in st.session_state and "recommendation" in st.session_state:
+            report: pipeline.PipelineReport = st.session_state["report"]
+            recommendation: pipeline.Recommendation = st.session_state["recommendation"]
+
+            # EF12: Skipped assets message
+            if report.skipped:
+                for skipped_asset, reason in report.skipped:
+                    st.warning(f"Actif ignoré : **{skipped_asset.symbol}** ({skipped_asset.name}) — {reason}")
+
+            # RG15: Save failure warning
+            if any(p.save_failed for p in report.predictions):
+                st.warning(
+                    "Avertissement : la sauvegarde sur disque a échoué pour certains modèles "
+                    "(dossier models/ non accessible en écriture). L'analyse continue avec les modèles en mémoire."
+                )
+
+            if not report.predictions:
+                st.error("Aucun actif n'a pu être analysé. Veuillez vérifier votre connexion réseau.")
+                render_disclaimer()
+                return
+
+            st.header("Résultats de l'analyse")
+
+            # EF13, RG8: Best opportunity or no UP opportunity
+            if recommendation.best is None:
+                st.info("Aucune opportunité haussière cette semaine.")
+            else:
+                best = recommendation.best
+                prob_str = f"{best.prob_up * 100:.1f}".replace(".", ",")
+                price_str = f"{best.last_price:.2f}".replace(".", ",")
+                parts_str = f"{recommendation.quantity:.4f}".replace(".", ",")
+                amount_str = f"{recommendation.amount_invested:.2f}".replace(".", ",")
+
+                with st.container(border=True):
+                    col_best1, col_best2 = st.columns([3, 1])
+                    with col_best1:
+                        st.markdown(
+                            f"### MEILLEURE OPPORTUNITÉ : {best.asset.symbol} ({best.asset.name})\n\n"
+                            f"**Tendance :** {best.direction} &nbsp;&nbsp;|&nbsp;&nbsp; "
+                            f"**Probabilité de hausse :** {prob_str} % &nbsp;&nbsp;|&nbsp;&nbsp; "
+                            f"**Prix :** {price_str} USD\n\n"
+                            f"**Vous pouvez acheter :** {parts_str} parts (montant : {amount_str} USD)"
+                        )
+                    with col_best2:
+                        st.metric("Tendance", best.direction)
+
+            # EF18: Model summary count line
+            oldest_dt = min(p.trained_at for p in report.predictions)
+            oldest_str = oldest_dt.strftime("%d/%m/%Y")
+            st.caption(
+                f"Modèles : {report.n_reused} réutilisés, {report.n_trained} entraînés aujourd'hui "
+                f"· plus ancien entraîné le {oldest_str}"
+            )
+
+            # EF9, EF11, EF18: Table of assets ranking
+            st.subheader(f"Classement des {len(report.predictions)} actifs")
+            table_rows = []
+            for rank, p in enumerate(report.predictions, start=1):
+                origin = "réutilisé" if p.from_cache else "entraîné"
+                trained_date = p.trained_at.strftime("%d/%m/%Y")
+                prob_val = f"{p.prob_up * 100:.1f}".replace(".", ",") + " %"
+                acc_val = f"{p.model_accuracy * 100:.1f}".replace(".", ",") + " %"
+                base_val = f"{p.baseline_accuracy * 100:.1f}".replace(".", ",") + " %"
+                table_rows.append(
+                    {
+                        "#": rank,
+                        "Symbole": p.asset.symbol,
+                        "Nom": p.asset.name,
+                        "Tendance": p.direction,
+                        "Prob. hausse": prob_val,
+                        "Fiabilité modèle": f"{acc_val} (base: {base_val})",
+                        "Entraîné le": f"{trained_date} ({origin})",
+                    }
+                )
+            st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+
+            # EF19: "Réentraîner les modèles" button
+            if st.button("Réentraîner les modèles"):
+                execute_pipeline(asset_type, val_result, force=True)
+                st.rerun()
+
+            # EF14: Chart price + SMA for selected asset
+            st.subheader("Graphique du prix et des moyennes mobiles")
+            symbol_options = [p.asset.symbol for p in report.predictions]
+            default_idx = (
+                symbol_options.index(recommendation.best.asset.symbol)
+                if recommendation.best and recommendation.best.asset.symbol in symbol_options
+                else 0
+            )
+            selected_sym = st.selectbox(
+                "Sélectionner un actif pour afficher le graphique :",
+                options=symbol_options,
+                index=default_idx,
+            )
+            try:
+                chart_df = pipeline.get_chart_data(selected_sym)
+                st.line_chart(chart_df)
+            except pipeline.DataUnavailableError as err:
+                st.warning(f"Données graphiques indisponibles pour {selected_sym} : {err}")
+            except Exception as err:
+                st.warning(f"Impossible de charger le graphique pour {selected_sym} : {err}")
+
+    render_disclaimer()
 
 
 if __name__ == "__main__":

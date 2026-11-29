@@ -32,7 +32,7 @@ Stubs with full signatures and docstrings already exist in `src/` and `app.py`. 
 **Prompt:**
 > Implement `get_or_train`, `run` and `build_recommendation` in `src/pipeline.py` (EF8, EF15, EF16, EF17, EF12; RG8, RG10, RG11, RG12, RG15, RG4, RG5). Reuse a model only if `model_store.is_valid(...)`; otherwise train and save; ALWAYS download recent data and predict on its last row; if `force` and the network fails keep old models; one failing asset must not stop the others. Add offline tests in `tests/test_pipeline.py` by monkeypatching `fetch_history` and using a temp models dir: (1) first run trains & saves, second run reuses (`from_cache=True`, no training call), (2) expired model is retrained, (3) corrupt file is retrained silently, (4) unwritable models dir sets `save_failed=True` but still returns a prediction, (5) an asset with no data is skipped and reported, (6) no UP prediction → `best=None`.
 
-## [ ] Phase 6 — `app.py` (Streamlit UI)
+## [x] Phase 6 — `app.py` (Streamlit UI)
 **Prompt:**
 > Implement `app.py` following `docs/SPEC.md` section 9 exactly (French texts, mockups). The UI must contain NO business logic: call `validator.validate`, `finder.get_assets`, `pipeline.run`, `pipeline.build_recommendation`. Requirements: EF1, EF2, EF9, EF13, EF14 (price + SMA chart for the selected asset), EF18 (training date + "réutilisé"/"entraîné" origin), EF19 ("Réentraîner les modèles" button → `run(force=True)`), progress bar that distinguishes "Chargement du modèle" and "Entraînement du modèle" (ENF2), RG15 discreet warning if a save failed, skipped-assets message (EF12), "aucune opportunité haussière" message (RG8). Keep budget/choices/results in `st.session_state` only. Then run `streamlit run app.py` and check both Stocks and Crypto work.
 

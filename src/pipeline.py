@@ -446,3 +446,29 @@ def build_recommendation(report: PipelineReport, validation: ValidationResult) -
         amount_invested=amount_invested,
         ranking=list(report.predictions),
     )
+
+
+def get_chart_data(symbol: str, period: str = RECENT_PERIOD) -> pd.DataFrame:
+    """Return historical Close price and moving averages for plotting (EF14).
+
+    Returns a DataFrame with columns 'Prix', 'SMA 10', 'SMA 50' indexed by Date.
+    """
+    df = fetch_history(symbol, period)
+    close_col = "Close" if "Close" in df.columns else ("close" if "close" in df.columns else None)
+    if close_col is None:
+        raise DataUnavailableError(f"Missing Close column for {symbol}")
+
+    close = df[close_col].astype(float)
+    sma_s = close.rolling(window=SMA_SHORT).mean()
+    sma_l = close.rolling(window=SMA_LONG).mean()
+
+    chart_df = pd.DataFrame(
+        {
+            "Prix": close,
+            f"SMA {SMA_SHORT}": sma_s,
+            f"SMA {SMA_LONG}": sma_l,
+        },
+        index=df.index,
+    )
+    return chart_df.dropna()
+

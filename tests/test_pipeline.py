@@ -534,3 +534,15 @@ def test_build_recommendation_sizing_stocks_vs_crypto(monkeypatch, tmp_path, syn
     assert rec_crypto.quantity == 2.5
     assert rec_crypto.amount_invested == 250.0
 
+
+def test_get_chart_data(monkeypatch, synthetic_prices):
+    """EF14: get_chart_data returns DataFrame with Prix, SMA 10, SMA 50 without NaNs."""
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+    chart_df = pipeline.get_chart_data("AAPL")
+    assert "Prix" in chart_df.columns
+    assert f"SMA {pipeline.SMA_SHORT}" in chart_df.columns
+    assert f"SMA {pipeline.SMA_LONG}" in chart_df.columns
+    assert not chart_df.isna().any().any()
+    assert len(chart_df) == len(synthetic_prices) - (pipeline.SMA_LONG - 1)
+
+
