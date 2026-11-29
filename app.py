@@ -27,6 +27,7 @@ def execute_pipeline(
     status_text = st.empty()
 
     def on_progress(symbol: str, status: str) -> None:
+        """Update progress bar and status message during pipeline execution."""
         nonlocal completed_assets
         if status == "loading":
             status_text.info(f"Chargement du modèle : {symbol}…")

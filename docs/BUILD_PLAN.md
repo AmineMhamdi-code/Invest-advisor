@@ -40,7 +40,7 @@ Stubs with full signatures and docstrings already exist in `src/` and `app.py`. 
 **Prompt:**
 > Run the `/spec-audit` workflow: build the table EF/ENF/RG → status → file/function, fix anything missing or partial, tick the checklist at the end of `docs/SPEC.md`. Then run the app twice for the same asset type and report the time of the 1st analysis vs the 2nd (should be much faster, models reused from `models/`).
 
-## [ ] Phase 8 — Polish and report material
+## [x] Phase 8 — Polish and report material
 **Prompt:**
 > Check docstrings and type annotations everywhere (ENF5), make sure `requirements.txt` pins the installed scikit-learn version (ENF6), `models/` is git-ignored, and `README.md` is accurate. Produce `docs/TEST_REPORT.md` with the pytest results and the 1st-vs-2nd analysis timing for the demo.
 

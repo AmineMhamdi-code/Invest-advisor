@@ -260,6 +260,7 @@ def test_app_retrain_button(monkeypatch, sample_report):
     calls = []
 
     def mock_run(assets, force=False, on_progress=None):
+        """Mock pipeline.run recording force parameter calls."""
         calls.append(force)
         return sample_report
 

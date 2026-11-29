@@ -124,6 +124,7 @@ def test_split_is_chronological(synthetic_prices, monkeypatch):
     original_fit = RandomForestClassifier.fit
 
     def spy_fit(self, X, y, *args, **kwargs):
+        """Spy on RandomForestClassifier.fit to capture the train index split."""
         captured_splits["train_index"] = X.index
         return original_fit(self, X, y, *args, **kwargs)
 
@@ -291,6 +292,7 @@ def test_lifecycle_first_run_trains_second_run_reuses(monkeypatch, tmp_path, syn
     orig_train = pipeline.train
 
     def spy_train(df):
+        """Spy on pipeline.train to count training invocations."""
         nonlocal train_calls
         train_calls += 1
         return orig_train(df)
@@ -401,6 +403,7 @@ def test_run_asset_with_no_data_is_skipped_and_reported(monkeypatch, tmp_path, s
     bad_asset = Asset(symbol="BAD", name="Bad Asset", asset_type="stocks", fractional=False)
 
     def mock_fetch(symbol: str, period: str) -> pd.DataFrame:
+        """Mock history fetch that simulates failure for symbol BAD."""
         if symbol == "BAD":
             raise DataUnavailableError("Yahoo Finance unreachable or empty")
         return synthetic_prices
@@ -455,6 +458,7 @@ def test_force_retrain_keeps_old_model_when_network_fails(monkeypatch, tmp_path,
 
     # Network fails during forced retrain
     def failing_fetch(symbol: str, period: str) -> pd.DataFrame:
+        """Mock history fetch simulating network failure."""
         raise DataUnavailableError("Network timeout during force retrain")
 
     monkeypatch.setattr(pipeline, "fetch_history", failing_fetch)
@@ -475,6 +479,7 @@ def test_progress_callback_receives_expected_statuses(monkeypatch, tmp_path, syn
     events: list[tuple[str, str]] = []
 
     def on_prog(sym: str, status: str) -> None:
+        """Capture progress event transitions."""
         events.append((sym, status))
 
     # 1. First run: training then predicting
@@ -493,6 +498,7 @@ def test_progress_callback_receives_expected_statuses(monkeypatch, tmp_path, syn
     fail_asset = Asset(symbol="ERR", name="Error Asset", asset_type="stocks", fractional=False)
 
     def failing_fetch(sym: str, period: str) -> pd.DataFrame:
+        """Mock history fetch simulating failure for skipped asset."""
         raise DataUnavailableError("Fetch failed")
 
     monkeypatch.setattr(pipeline, "fetch_history", failing_fetch)
