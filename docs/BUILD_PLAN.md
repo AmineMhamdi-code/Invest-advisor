@@ -24,7 +24,7 @@ Stubs with full signatures and docstrings already exist in `src/` and `app.py`. 
 `finder.py` is already complete. **Prompt:**
 > Review `src/finder.py` against EF5 and RG9. Add `tests/test_finder.py` (10 assets per type, unique symbols, crypto fractional / stocks not, ValueError on unknown type). Run `pytest`.
 
-## [ ] Phase 4 — `src/pipeline.py` building blocks
+## [x] Phase 4 — `src/pipeline.py` building blocks
 **Prompt:**
 > In `src/pipeline.py`, implement `fetch_history`, `build_features`, `train`, `predict` following the docstrings (EF6, EF7, EF8, RG6, RG7, ENF4). `fetch_history` is the only function that calls yfinance and must raise `DataUnavailableError` on network errors/empty data (EF12). Then write `tests/test_pipeline.py` that works OFFLINE with a synthetic price DataFrame (random walk, 600 rows) and checks: feature columns/order, no NaN in training features, target has no leakage (last 5 rows dropped), the split is chronological, `train` returns accuracy and baseline in [0, 1], `predict` returns a valid direction and probability. Do not call the network in tests.
 

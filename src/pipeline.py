@@ -9,6 +9,10 @@ from datetime import datetime
 from typing import Any, Callable
 
 import pandas as pd
+import streamlit as st
+import yfinance as yf
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score
 
 from src import model_store
 from src.finder import Asset
@@ -73,6 +77,7 @@ class Recommendation:
     ranking: list[AssetPrediction]
 
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
 def fetch_history(symbol: str, period: str) -> pd.DataFrame:
     """Download daily OHLCV history with yfinance (EF6, EF12).
 
@@ -81,7 +86,45 @@ def fetch_history(symbol: str, period: str) -> pd.DataFrame:
       (flatten yfinance's MultiIndex columns if present; drop rows with NaN Close).
     - Raise DataUnavailableError for network errors, empty data or too few rows.
     """
-    raise NotImplementedError
+    try:
+        ticker = yf.Ticker(symbol)
+        df = ticker.history(period=period)
+    except Exception as exc:
+        raise DataUnavailableError(f"Failed to fetch data for {symbol}: {exc}") from exc
+
+    if df is None or df.empty:
+        raise DataUnavailableError(f"No history data returned for {symbol} (period={period})")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        if "Close" in df.columns.get_level_values(0):
+            df.columns = df.columns.get_level_values(0)
+        elif "Close" in df.columns.get_level_values(1):
+            df.columns = df.columns.get_level_values(1)
+        else:
+            df.columns = [col[0] for col in df.columns]
+
+    if not isinstance(df.index, pd.DatetimeIndex):
+        try:
+            df.index = pd.to_datetime(df.index)
+        except Exception as exc:
+            raise DataUnavailableError(f"Invalid date index for {symbol}: {exc}") from exc
+
+    close_col = "Close" if "Close" in df.columns else ("close" if "close" in df.columns else None)
+    if close_col is None:
+        raise DataUnavailableError(f"Missing 'Close' column for {symbol}")
+
+    df = df.dropna(subset=[close_col])
+
+    required_cols = ["Open", "High", "Low", "Close", "Volume"]
+    available_cols = [col for col in required_cols if col in df.columns]
+    df = df[available_cols]
+
+    if len(df) < SMA_LONG:
+        raise DataUnavailableError(
+            f"Too few rows ({len(df)}) returned for {symbol} to compute features (minimum {SMA_LONG})"
+        )
+
+    return df
 
 
 def build_features(df: pd.DataFrame, with_target: bool) -> pd.DataFrame:
@@ -94,7 +137,68 @@ def build_features(df: pd.DataFrame, with_target: bool) -> pd.DataFrame:
     the last HORIZON_DAYS rows (no target, RG6). Drop rows with NaN features (except for the last
     row when with_target=False: it must be kept for prediction).
     """
-    raise NotImplementedError
+    if df.empty:
+        cols = FEATURE_COLUMNS + (["target"] if with_target else [])
+        return pd.DataFrame(columns=cols)
+
+    close_col = "Close" if "Close" in df.columns else ("close" if "close" in df.columns else None)
+    if close_col is None:
+        raise DataUnavailableError("Missing Close column in price data")
+
+    close = df[close_col].astype(float)
+
+    # 1. Moving average ratios: close / SMA - 1
+    sma_short = (close / close.rolling(window=SMA_SHORT).mean()) - 1.0
+    sma_long = (close / close.rolling(window=SMA_LONG).mean()) - 1.0
+
+    # 2. RSI with Wilder's exponential moving average
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / RSI_PERIOD, min_periods=RSI_PERIOD).mean()
+    avg_loss = loss.ewm(alpha=1.0 / RSI_PERIOD, min_periods=RSI_PERIOD).mean()
+    total = avg_gain + avg_loss
+    rsi = pd.Series(50.0, index=close.index, dtype=float)
+    mask = total > 0.0
+    rsi[mask] = 100.0 * (avg_gain[mask] / total[mask])
+    rsi[avg_gain.isna() | avg_loss.isna()] = float("nan")
+
+    # 3. Volatility: rolling std of daily returns over VOL_WINDOW
+    ret_daily = close.pct_change(1)
+    volatility = ret_daily.rolling(window=VOL_WINDOW).std()
+
+    # 4. Momentum returns
+    ret_1 = close.pct_change(1)
+    ret_5 = close.pct_change(5)
+
+    feats = pd.DataFrame(
+        {
+            "sma_short": sma_short,
+            "sma_long": sma_long,
+            "rsi": rsi,
+            "volatility": volatility,
+            "ret_1": ret_1,
+            "ret_5": ret_5,
+        },
+        index=df.index,
+    )
+
+    if with_target:
+        future_close = close.shift(-HORIZON_DAYS)
+        feats["target"] = (future_close > close).astype(int)
+        if len(feats) > HORIZON_DAYS:
+            feats = feats.iloc[:-HORIZON_DAYS]
+        else:
+            feats = feats.iloc[0:0]
+        feats = feats.dropna(subset=FEATURE_COLUMNS + ["target"]).copy()
+        feats["target"] = feats["target"].astype(int)
+        return feats[FEATURE_COLUMNS + ["target"]]
+    else:
+        if not feats.empty:
+            valid_mask = ~feats[FEATURE_COLUMNS].isna().any(axis=1)
+            valid_mask.iloc[-1] = True
+            feats = feats[valid_mask].copy()
+        return feats[FEATURE_COLUMNS]
 
 
 def train(df: pd.DataFrame) -> tuple[Any, dict[str, float]]:
@@ -104,12 +208,68 @@ def train(df: pd.DataFrame) -> tuple[Any, dict[str, float]]:
     where accuracy is measured on the test part and baseline = share of UP (1) in the test target.
     Raise DataUnavailableError if there are too few rows to train/test.
     """
-    raise NotImplementedError
+    if "target" not in df.columns or not set(FEATURE_COLUMNS).issubset(df.columns):
+        df = build_features(df, with_target=True)
+
+    if len(df) < 20:
+        raise DataUnavailableError(f"Too few rows ({len(df)}) to train and evaluate model")
+
+    split_idx = int(len(df) * TRAIN_FRACTION)
+    train_df = df.iloc[:split_idx]
+    test_df = df.iloc[split_idx:]
+
+    if len(train_df) == 0 or len(test_df) == 0:
+        raise DataUnavailableError("Split resulted in empty train or test set")
+
+    X_train = train_df[FEATURE_COLUMNS]
+    y_train = train_df["target"].astype(int)
+    X_test = test_df[FEATURE_COLUMNS]
+    y_test = test_df["target"].astype(int)
+
+    model = RandomForestClassifier(random_state=RANDOM_STATE)
+    model.fit(X_train, y_train)
+
+    y_pred = model.predict(X_test)
+    accuracy = float(accuracy_score(y_test, y_pred))
+    baseline = float((y_test == 1).mean()) if len(y_test) > 0 else 0.0
+
+    return model, {"accuracy": accuracy, "baseline": baseline}
 
 
 def predict(model: Any, df_recent: pd.DataFrame) -> tuple[str, float, float]:
     """Predict on the LAST feature row of recent data (RG12). Returns (direction, prob_up, last_price)."""
-    raise NotImplementedError
+    if df_recent.empty:
+        raise DataUnavailableError("Empty recent data provided for prediction")
+
+    close_col = "Close" if "Close" in df_recent.columns else ("close" if "close" in df_recent.columns else None)
+    if close_col is not None:
+        last_price = float(df_recent[close_col].iloc[-1])
+    else:
+        last_price = 0.0
+
+    if set(FEATURE_COLUMNS).issubset(df_recent.columns):
+        feat_df = df_recent[FEATURE_COLUMNS]
+    else:
+        feat_df = build_features(df_recent, with_target=False)
+
+    if feat_df.empty:
+        raise DataUnavailableError("No feature data could be computed for prediction")
+
+    last_row = feat_df[FEATURE_COLUMNS].iloc[[-1]]
+    if last_row.isna().any().any():
+        raise DataUnavailableError("Recent feature row contains NaNs; insufficient history")
+
+    classes = list(getattr(model, "classes_", [0, 1]))
+    probs = model.predict_proba(last_row)[0]
+    if 1 in classes:
+        prob_up = float(probs[classes.index(1)])
+    else:
+        prob_up = 0.0
+
+    pred_label = model.predict(last_row)[0]
+    direction = "UP" if pred_label == 1 else "DOWN"
+
+    return direction, prob_up, last_price
 
 
 def get_or_train(
