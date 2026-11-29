@@ -36,7 +36,7 @@ Stubs with full signatures and docstrings already exist in `src/` and `app.py`. 
 **Prompt:**
 > Implement `app.py` following `docs/SPEC.md` section 9 exactly (French texts, mockups). The UI must contain NO business logic: call `validator.validate`, `finder.get_assets`, `pipeline.run`, `pipeline.build_recommendation`. Requirements: EF1, EF2, EF9, EF13, EF14 (price + SMA chart for the selected asset), EF18 (training date + "réutilisé"/"entraîné" origin), EF19 ("Réentraîner les modèles" button → `run(force=True)`), progress bar that distinguishes "Chargement du modèle" and "Entraînement du modèle" (ENF2), RG15 discreet warning if a save failed, skipped-assets message (EF12), "aucune opportunité haussière" message (RG8). Keep budget/choices/results in `st.session_state` only. Then run `streamlit run app.py` and check both Stocks and Crypto work.
 
-## [ ] Phase 7 — Integration check and spec audit
+## [x] Phase 7 — Integration check and spec audit
 **Prompt:**
 > Run the `/spec-audit` workflow: build the table EF/ENF/RG → status → file/function, fix anything missing or partial, tick the checklist at the end of `docs/SPEC.md`. Then run the app twice for the same asset type and report the time of the 1st analysis vs the 2nd (should be much faster, models reused from `models/`).
 

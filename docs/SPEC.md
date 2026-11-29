@@ -164,8 +164,8 @@ Source: `app.py`, `src/validator.py`, `src/finder.py`, `src/pipeline.py`, `src/m
 Aging model → 7-day expiry, date shown, forced retrain · Ephemeral host disk → automatic fallback to training · Corrupt/half-written file → atomic write + detect and retrain · scikit-learn upgrade → version in metadata · Malicious `.joblib` → folder not user-writable, no upload · Simultaneous sessions → atomic writes, last write wins · Reuse seen as reliability → dated metrics + disclaimer.
 
 ## 12. Coverage checklist (tick when implemented AND tested/verified)
-- [ ] EF1 [ ] EF2 [ ] EF3 [ ] EF4 [ ] EF5 [ ] EF6 [ ] EF7 [ ] EF8 [ ] EF9 [ ] EF10
-- [ ] EF11 [ ] EF12 [ ] EF13 [ ] EF14 [ ] EF15 [ ] EF16 [ ] EF17 [ ] EF18 [ ] EF19
-- [ ] ENF1 [ ] ENF2 [ ] ENF3 [ ] ENF4 [ ] ENF5 [ ] ENF6 [ ] ENF7 [ ] ENF8 [ ] ENF9
-- [ ] RG1 [ ] RG2 [ ] RG3 [ ] RG4 [ ] RG5 [ ] RG6 [ ] RG7 [ ] RG8 [ ] RG9 [ ] RG10
-- [ ] RG11 [ ] RG12 [ ] RG13 [ ] RG14 [ ] RG15
+- [x] EF1 [x] EF2 [x] EF3 [x] EF4 [x] EF5 [x] EF6 [x] EF7 [x] EF8 [x] EF9 [x] EF10
+- [x] EF11 [x] EF12 [x] EF13 [x] EF14 [x] EF15 [x] EF16 [x] EF17 [x] EF18 [x] EF19
+- [x] ENF1 [x] ENF2 [x] ENF3 [x] ENF4 [x] ENF5 [x] ENF6 [x] ENF7 [x] ENF8 [x] ENF9
+- [x] RG1 [x] RG2 [x] RG3 [x] RG4 [x] RG5 [x] RG6 [x] RG7 [x] RG8 [x] RG9 [x] RG10
+- [x] RG11 [x] RG12 [x] RG13 [x] RG14 [x] RG15
