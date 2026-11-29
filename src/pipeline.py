@@ -21,8 +21,8 @@ from src.validator import ValidationResult, compute_quantity
 
 # --- Parameters ------------------------------------------------------------
 MODEL_MAX_AGE_DAYS: int = 7          # RG10
-TRAIN_PERIOD: str = "2y"             # EF6: history used for training
-RECENT_PERIOD: str = "6mo"           # RG12: enough rows for the 50-day SMA + RSI + volatility
+TRAIN_PERIOD: str = "5y"             # EF6: history used for training
+RECENT_PERIOD: str = "1y"           # RG12: enough rows for the 50-day SMA + RSI + volatility
 HORIZON_DAYS: int = 5                # RG6: target looks 5 trading days ahead
 TRAIN_FRACTION: float = 0.8          # RG7: chronological split
 RANDOM_STATE: int = 42               # ENF4
