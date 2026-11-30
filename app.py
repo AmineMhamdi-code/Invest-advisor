@@ -6,10 +6,15 @@ State (budget, choices, results) lives in st.session_state only (ENF1).
 from __future__ import annotations
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from src import finder, pipeline, validator
+from src.pipeline import AssetPrediction
 from src.validator import ASSET_CRYPTO, ASSET_STOCKS, UserInput
+
+# --- Chart constants --------------------------------------------------------
+PREDICTION_HORIZON_DAYS: int = 5  # RG6: prediction covers 5 trading days
 
 
 def execute_pipeline(
@@ -63,6 +68,122 @@ def render_disclaimer() -> None:
         "un conseil en investissement. Réutiliser un modèle sauvegardé économise des ressources "
         "mais ne le rend pas plus fiable : son accuracy correspond à la date de son entraînement."
     )
+
+
+def _build_prediction_chart(
+    chart_df: pd.DataFrame,
+    pred: AssetPrediction | None,
+) -> go.Figure:
+    """Build a Plotly figure with price, SMAs, and a prediction overlay (EF14).
+
+    - Price and SMA lines from *chart_df* (columns ``Prix``, ``SMA 10``, ``SMA 50``).
+    - If *pred* is not None: a direction marker (green ▲ / red ▼) on the last
+      data point, plus a shaded band covering the next 5 trading days.
+    """
+    fig = go.Figure()
+
+    # --- Price line ---
+    fig.add_trace(go.Scatter(
+        x=chart_df.index,
+        y=chart_df["Prix"],
+        mode="lines",
+        name="Prix",
+        line={"color": "#1f77b4", "width": 2},
+    ))
+
+    # --- SMA lines ---
+    if "SMA 10" in chart_df.columns:
+        fig.add_trace(go.Scatter(
+            x=chart_df.index,
+            y=chart_df["SMA 10"],
+            mode="lines",
+            name="SMA 10",
+            line={"color": "#ff7f0e", "width": 1, "dash": "dash"},
+        ))
+    if "SMA 50" in chart_df.columns:
+        fig.add_trace(go.Scatter(
+            x=chart_df.index,
+            y=chart_df["SMA 50"],
+            mode="lines",
+            name="SMA 50",
+            line={"color": "#9467bd", "width": 1, "dash": "dot"},
+        ))
+
+    # --- Prediction overlay (marker + shaded horizon band) ---
+    if pred is not None and not chart_df.empty:
+        is_up = pred.direction == "UP"
+        color = "green" if is_up else "red"
+        marker_symbol = "triangle-up" if is_up else "triangle-down"
+        last_date = chart_df.index[-1]
+        last_price = float(chart_df["Prix"].iloc[-1])
+
+        # French-formatted hover label
+        prob_str = f"{pred.prob_up * 100:.1f}".replace(".", ",")
+        price_str = f"{last_price:,.2f}".replace(",", " ").replace(".", ",")
+        trained_str = pred.trained_at.strftime("%d/%m/%Y")
+        hover_text = (
+            f"<b>Prédiction : {pred.direction}</b><br>"
+            f"Prob. hausse : {prob_str} %<br>"
+            f"Prix : {price_str} USD<br>"
+            f"Modèle entraîné le {trained_str}"
+        )
+
+        # Direction marker on the last data point
+        fig.add_trace(go.Scatter(
+            x=[last_date],
+            y=[last_price],
+            mode="markers",
+            name=f"Prédiction {pred.direction}",
+            marker={
+                "symbol": marker_symbol,
+                "size": 16,
+                "color": color,
+                "line": {"width": 1, "color": "white"},
+            },
+            hovertext=hover_text,
+            hoverinfo="text",
+        ))
+
+        # Shaded band for the prediction horizon (next 5 trading days)
+        future_dates = pd.bdate_range(
+            start=last_date + pd.tseries.offsets.BDay(1),
+            periods=PREDICTION_HORIZON_DAYS,
+        )
+        if len(future_dates) > 0:
+            band_start = future_dates[0]
+            band_end = future_dates[-1]
+            y_min = float(chart_df["Prix"].min())
+            y_max = float(chart_df["Prix"].max())
+            band_color = "rgba(0,180,0,0.10)" if is_up else "rgba(220,0,0,0.10)"
+            border_color = "rgba(0,180,0,0.35)" if is_up else "rgba(220,0,0,0.35)"
+            fig.add_shape(
+                type="rect",
+                x0=band_start, x1=band_end,
+                y0=y_min, y1=y_max,
+                fillcolor=band_color,
+                line={"width": 1, "color": border_color},
+                layer="below",
+            )
+            # Annotation in the middle of the band
+            mid_date = future_dates[len(future_dates) // 2]
+            fig.add_annotation(
+                x=mid_date,
+                y=y_max,
+                text=f"Horizon 5j · {pred.direction}",
+                showarrow=False,
+                font={"size": 10, "color": color},
+                yshift=10,
+            )
+
+    fig.update_layout(
+        xaxis_title="Date",
+        yaxis_title="Prix (USD)",
+        hovermode="x unified",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
+        margin={"l": 40, "r": 20, "t": 30, "b": 40},
+    )
+
+    return fig
 
 
 def main() -> None:
@@ -207,7 +328,7 @@ def main() -> None:
                 execute_pipeline(asset_type, val_result, force=True)
                 st.rerun()
 
-            # EF14: Chart price + SMA for selected asset
+            # EF14: Chart price + SMA + prediction marker for selected asset
             st.subheader("Graphique du prix et des moyennes mobiles")
             symbol_options = [p.asset.symbol for p in report.predictions]
             default_idx = (
@@ -220,9 +341,21 @@ def main() -> None:
                 options=symbol_options,
                 index=default_idx,
             )
+
+            # Find the prediction for the selected symbol
+            selected_pred: AssetPrediction | None = next(
+                (p for p in report.predictions if p.asset.symbol == selected_sym),
+                None,
+            )
+
             try:
                 chart_df = pipeline.get_chart_data(selected_sym)
-                st.line_chart(chart_df)
+                fig = _build_prediction_chart(chart_df, selected_pred)
+                st.plotly_chart(fig, use_container_width=True)
+                st.caption(
+                    "La flèche indique la tendance prédite sur 5 jours, "
+                    "pas un prix. Prédiction indicative, sans garantie."
+                )
             except pipeline.DataUnavailableError as err:
                 st.warning(f"Données graphiques indisponibles pour {selected_sym} : {err}")
             except Exception as err:

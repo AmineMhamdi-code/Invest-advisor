@@ -151,7 +151,13 @@ Notes:
    - "Modèles : 8 réutilisés, 2 entraînés aujourd'hui · plus ancien entraîné le jj/mm/aaaa"
    - Table "Classement des 10 actifs": # | Symbole | Tendance | Prob. hausse | Fiabilité modèle (accuracy, vs baseline) | Entraîné le
    - Button "Réentraîner les modèles"
-   - Chart: price + SMA for the selected asset (optional)
+   - Plotly chart (EF14): price + SMA 10 + SMA 50 for the selected asset, with prediction overlay:
+     a green ▲ (UP) or red ▼ (DOWN) marker at the last data point with hover text showing
+     direction, probability of UP in %, last price, and model training date (French format);
+     a shaded band covering the next 5 trading days (prediction horizon, RG6), green for UP /
+     red for DOWN, with an "Horizon 5j · UP/DOWN" annotation. No invented future price line.
+     Caption: "La flèche indique la tendance prédite sur 5 jours, pas un prix. Prédiction
+     indicative, sans garantie."
    - Footer disclaimer: "Avertissement : prédictions indicatives, sans garantie." and the section-7 paragraph below.
 6. If no asset is UP: "Aucune opportunité haussière cette semaine."
 
