@@ -9,7 +9,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from src import finder, pipeline, validator
+from src import currency, finder, pipeline, validator
 from src.pipeline import AssetPrediction
 from src.validator import ASSET_CRYPTO, ASSET_STOCKS, UserInput
 
@@ -70,9 +70,55 @@ def render_disclaimer() -> None:
     )
 
 
+def _resolve_display_currency(selected_ccy: str) -> tuple[str, float]:
+    """Fetch the active FX rate for *selected_ccy*, falling back to USD on failure (RG17)."""
+    if selected_ccy == currency.BASE_CURRENCY:
+        return currency.BASE_CURRENCY, 1.0
+    try:
+        rate = pipeline.fetch_fx_rate(selected_ccy)
+        return selected_ccy, rate
+    except pipeline.DataUnavailableError:
+        st.warning(
+            f"Impossible de récupérer le taux de change pour {selected_ccy} "
+            "(données indisponibles). Affichage en USD par défaut."
+        )
+        return currency.BASE_CURRENCY, 1.0
+
+
+def _convert_chart_data(
+    chart_df: pd.DataFrame,
+    display_ccy: str,
+    fx_rate: float,
+) -> tuple[pd.DataFrame, bool]:
+    """Convert chart price and SMA columns to *display_ccy* using daily FX history (EF22).
+
+    Falls back to the constant latest *fx_rate* if historical FX data is unavailable.
+    Returns ``(converted_df, used_fallback)``.
+    """
+    if display_ccy == currency.BASE_CURRENCY or chart_df.empty:
+        return chart_df, False
+
+    converted = chart_df.copy()
+    price_cols = [
+        col
+        for col in ("Prix", f"SMA {pipeline.SMA_SHORT}", f"SMA {pipeline.SMA_LONG}")
+        if col in converted.columns
+    ]
+    try:
+        fx_series = pipeline.fetch_fx_history(display_ccy, pipeline.RECENT_PERIOD)
+        for col in price_cols:
+            converted[col] = currency.convert_series(converted[col], fx_series)
+        return converted, False
+    except (pipeline.DataUnavailableError, ValueError):
+        for col in price_cols:
+            converted[col] = currency.convert_series_constant(converted[col], fx_rate)
+        return converted, True
+
+
 def _build_prediction_chart(
     chart_df: pd.DataFrame,
     pred: AssetPrediction | None,
+    display_ccy: str = currency.BASE_CURRENCY,
 ) -> go.Figure:
     """Build a Plotly figure with price, SMAs, and a prediction overlay (EF14).
 
@@ -119,12 +165,12 @@ def _build_prediction_chart(
 
         # French-formatted hover label
         prob_str = f"{pred.prob_up * 100:.1f}".replace(".", ",")
-        price_str = f"{last_price:,.2f}".replace(",", " ").replace(".", ",")
+        price_str = currency.format_amount(last_price, display_ccy)
         trained_str = pred.trained_at.strftime("%d/%m/%Y")
         hover_text = (
             f"<b>Prédiction : {pred.direction}</b><br>"
             f"Prob. hausse : {prob_str} %<br>"
-            f"Prix : {price_str} USD<br>"
+            f"Prix : {price_str}<br>"
             f"Modèle entraîné le {trained_str}"
         )
 
@@ -177,7 +223,7 @@ def _build_prediction_chart(
 
     fig.update_layout(
         xaxis_title="Date",
-        yaxis_title="Prix (USD)",
+        yaxis_title=f"Prix ({display_ccy})",
         hovermode="x unified",
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
         margin={"l": 40, "r": 20, "t": 30, "b": 40},
@@ -192,7 +238,11 @@ def main() -> None:
     st.title("Aide à la décision d'investissement")
     st.caption("Outil pédagogique, pas un conseil financier")
 
-    col1, col2 = st.columns(2)
+    current_ccy = st.session_state.get("currency", currency.BASE_CURRENCY)
+    if current_ccy not in currency.SUPPORTED_CURRENCIES:
+        current_ccy = currency.BASE_CURRENCY
+
+    col1, col2, col3 = st.columns([2, 2, 1])
     with col1:
         asset_type_label = st.radio(
             "Type d'actif",
@@ -200,20 +250,38 @@ def main() -> None:
             horizontal=True,
         )
     with col2:
-        budget_usd = st.number_input(
-            "Budget (USD)",
+        budget_input = st.number_input(
+            f"Budget ({current_ccy})",
             min_value=0.0,
             value=100.00,
             step=10.0,
-            format="%.2f",
+            format="%.0f" if current_ccy == "JPY" else "%.2f",
+            key="budget_input",
         )
+    with col3:
+        selected_ccy = st.selectbox(
+            "Devise",
+            options=currency.SUPPORTED_CURRENCIES,
+            index=0,
+            key="currency",
+        )
+
+    display_ccy, fx_rate = _resolve_display_currency(selected_ccy)
+    if display_ccy != currency.BASE_CURRENCY:
+        min_ccy_str = currency.format_amount(
+            currency.from_usd(validator.MIN_BUDGET_USD, fx_rate),
+            display_ccy,
+        )
+        rate_str = f"{fx_rate:.4f}".replace(".", ",")
+        st.caption(f"Minimum : 10 USD (≈ {min_ccy_str}) · Taux indicatif : 1 USD = {rate_str} {display_ccy}")
 
     asset_type = ASSET_STOCKS if asset_type_label == "Actions" else ASSET_CRYPTO
 
     analyze_clicked = st.button("Analyser mon budget", type="primary")
 
     if analyze_clicked:
-        inp = UserInput(asset_type=asset_type, budget_usd=float(budget_usd))
+        budget_usd = currency.to_usd(float(budget_input), fx_rate)
+        inp = UserInput(asset_type=asset_type, budget_usd=budget_usd)
         val_result = validator.validate(inp)
         st.session_state["val_result"] = val_result
         st.session_state["analyzed_type"] = asset_type
@@ -228,18 +296,31 @@ def main() -> None:
         val_result = st.session_state["val_result"]
 
         if not val_result.is_valid:
-            st.error(val_result.message)
+            if (
+                display_ccy != currency.BASE_CURRENCY
+                and f"minimum {int(validator.MIN_BUDGET_USD)} USD" in val_result.message
+            ):
+                min_ccy_str = currency.format_amount(
+                    currency.from_usd(validator.MIN_BUDGET_USD, fx_rate),
+                    display_ccy,
+                )
+                st.error(
+                    f"Budget insuffisant : minimum {int(validator.MIN_BUDGET_USD)} USD "
+                    f"(≈ {min_ccy_str})."
+                )
+            else:
+                st.error(val_result.message)
             render_disclaimer()
             return
 
-        # Validation summary box (mockup 4.2)
-        fees_str = f"{val_result.fees_usd:.2f}".replace(".", ",")
+        # Validation summary box (mockup 4.2), converted to display currency
+        fees_str = currency.format_amount(currency.from_usd(val_result.fees_usd, fx_rate), display_ccy)
         pct_str = f"{val_result.fees_pct:.1f}".replace(".", ",")
-        net_str = f"{val_result.net_budget:.2f}".replace(".", ",")
+        net_str = currency.format_amount(currency.from_usd(val_result.net_budget, fx_rate), display_ccy)
 
         val_details = (
-            f"Frais estimés : {fees_str} USD ({pct_str} % du budget) &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"Budget net : {net_str} USD &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"Frais estimés : {fees_str} ({pct_str} % du budget) &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"Budget net : {net_str} &nbsp;&nbsp;|&nbsp;&nbsp; "
             f"Risque : {val_result.risk_level}"
         )
         if val_result.risk_level == validator.RISK_HIGH:
@@ -276,9 +357,12 @@ def main() -> None:
             else:
                 best = recommendation.best
                 prob_str = f"{best.prob_up * 100:.1f}".replace(".", ",")
-                price_str = f"{best.last_price:.2f}".replace(".", ",")
+                price_str = currency.format_amount(currency.from_usd(best.last_price, fx_rate), display_ccy)
                 parts_str = f"{recommendation.quantity:.4f}".replace(".", ",")
-                amount_str = f"{recommendation.amount_invested:.2f}".replace(".", ",")
+                amount_str = currency.format_amount(
+                    currency.from_usd(recommendation.amount_invested, fx_rate),
+                    display_ccy,
+                )
 
                 with st.container(border=True):
                     col_best1, col_best2 = st.columns([3, 1])
@@ -287,8 +371,8 @@ def main() -> None:
                             f"### MEILLEURE OPPORTUNITÉ : {best.asset.symbol} ({best.asset.name})\n\n"
                             f"**Tendance :** {best.direction} &nbsp;&nbsp;|&nbsp;&nbsp; "
                             f"**Probabilité de hausse :** {prob_str} % &nbsp;&nbsp;|&nbsp;&nbsp; "
-                            f"**Prix :** {price_str} USD\n\n"
-                            f"**Vous pouvez acheter :** {parts_str} parts (montant : {amount_str} USD)"
+                            f"**Prix :** {price_str}\n\n"
+                            f"**Vous pouvez acheter :** {parts_str} parts (montant : {amount_str})"
                         )
                     with col_best2:
                         st.metric("Tendance", best.direction)
@@ -301,12 +385,13 @@ def main() -> None:
                 f"· plus ancien entraîné le {oldest_str}"
             )
 
-            # EF9, EF11, EF18: Table of assets ranking
+            # EF9, EF11, EF18, EF22: Table of assets ranking
             st.subheader(f"Classement des {len(report.predictions)} actifs")
             table_rows = []
             for rank, p in enumerate(report.predictions, start=1):
                 origin = "réutilisé" if p.from_cache else "entraîné"
                 trained_date = p.trained_at.strftime("%d/%m/%Y")
+                price_val = currency.format_amount(currency.from_usd(p.last_price, fx_rate), display_ccy)
                 prob_val = f"{p.prob_up * 100:.1f}".replace(".", ",") + " %"
                 acc_val = f"{p.model_accuracy * 100:.1f}".replace(".", ",") + " %"
                 base_val = f"{p.baseline_accuracy * 100:.1f}".replace(".", ",") + " %"
@@ -315,6 +400,7 @@ def main() -> None:
                         "#": rank,
                         "Symbole": p.asset.symbol,
                         "Nom": p.asset.name,
+                        "Prix": price_val,
                         "Tendance": p.direction,
                         "Prob. hausse": prob_val,
                         "Fiabilité modèle": f"{acc_val} (base: {base_val})",
@@ -328,7 +414,7 @@ def main() -> None:
                 execute_pipeline(asset_type, val_result, force=True)
                 st.rerun()
 
-            # EF14: Chart price + SMA + prediction marker for selected asset
+            # EF14, EF22: Chart price + SMA + prediction marker for selected asset
             st.subheader("Graphique du prix et des moyennes mobiles")
             symbol_options = [p.asset.symbol for p in report.predictions]
             default_idx = (
@@ -350,12 +436,26 @@ def main() -> None:
 
             try:
                 chart_df = pipeline.get_chart_data(selected_sym)
-                fig = _build_prediction_chart(chart_df, selected_pred)
+                display_chart_df, used_fx_fallback = _convert_chart_data(
+                    chart_df,
+                    display_ccy,
+                    fx_rate,
+                )
+                fig = _build_prediction_chart(display_chart_df, selected_pred, display_ccy=display_ccy)
                 st.plotly_chart(fig, use_container_width=True)
                 st.caption(
                     "La flèche indique la tendance prédite sur 5 jours, "
                     "pas un prix. Prédiction indicative, sans garantie."
                 )
+                st.caption(
+                    "La prédiction est calculée sur le prix en USD. "
+                    "Les montants sont convertis pour l'affichage (taux indicatif)."
+                )
+                if used_fx_fallback:
+                    st.caption(
+                        f"Historique du taux de change indisponible pour {display_ccy} : "
+                        "graphique converti avec le dernier taux connu."
+                    )
             except pipeline.DataUnavailableError as err:
                 st.warning(f"Données graphiques indisponibles pour {selected_sym} : {err}")
             except Exception as err:

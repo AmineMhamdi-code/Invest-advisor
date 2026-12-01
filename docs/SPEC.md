@@ -45,6 +45,9 @@ Actors: anonymous user · Yahoo Finance (yfinance, external) · filesystem folde
 | EF17 | Detect missing / corrupt / incompatible file and retrain automatically, no visible error | Mandatory | model_store.py |
 | EF18 | Show each model's training date and origin (reused or newly trained) | Desirable | app.py |
 | EF19 | "Réentraîner les modèles" button forcing retraining | Optional | app.py |
+| EF20 | Choose display currency from a fixed list (USD, EUR, GBP, CHF, CAD, JPY) | Desirable | app.py, currency.py |
+| EF21 | Enter budget in the chosen currency and convert to USD before validation | Desirable | app.py, currency.py |
+| EF22 | Display amounts, ranking prices, and chart in the chosen currency without retraining | Desirable | app.py, currency.py, pipeline.py |
 
 ## 4. Non-functional requirements
 - **ENF1 Persistence limited to models**: no DB, no account, no user data. Only models + metadata written to `models/`. Budget/choice/results in `st.session_state`; price histories in a Streamlit cache with limited TTL.
@@ -76,11 +79,14 @@ Hosting constraint: persistence assumes a disk surviving restarts. On ephemeral 
 - **RG13 No user data**: a model depends only on the asset, never on budget or user → shareable across sessions.
 - **RG14 Dated metrics**: stored accuracy and baseline are those measured at training time on its test set; displayed with the training date.
 - **RG15 Save failure**: if `models/` is not writable, the analysis continues with the in-memory model and a discreet warning is shown.
+- **RG16 USD-only ML & validation**: models, features, targets, predictions, the 10 USD minimum, and fixed fees are always computed in USD; changing currency never retrains models or re-downloads asset histories.
+- **RG17 FX rate sourcing & fallback**: FX rates (`USD<CCY>=X`) are fetched only via yfinance in `pipeline.py` and cached with `st.cache_data` (TTL = 1 hour). If a rate is unavailable, show a clear French message and fall back to USD without crashing.
+- **RG18 Display-only conversion**: currency selection lives only in `st.session_state`; conversions are applied strictly at input/display time and are never written to disk.
 
 ## 6. Architecture
 ```
 Utilisateur → app.py (Streamlit)
-app.py → validator.py, finder.py, pipeline.py
+app.py → validator.py, finder.py, currency.py, pipeline.py
 pipeline.py → yfinance (external)   and   → model_store.py → models/ (disk)
 RAM: st.session_state + Streamlit data cache
 ```
@@ -139,32 +145,34 @@ Notes:
 
 ## 9. UI (French text), single page
 1. Title "Aide à la décision d'investissement" + caption "Outil pédagogique, pas un conseil financier".
-2. Radio: Actions / Cryptomonnaies. Number input "Budget (USD)" (default 100.00). Button "Analyser mon budget".
-3. Validation result box:
+2. Radio: Actions / Cryptomonnaies. Number input "Budget (CCY)" (default 100.00; 0 decimals for JPY, 2 for others) alongside a currency selectbox "Devise" (`USD`, `EUR`, `GBP`, `CHF`, `CAD`, `JPY`, default `USD`). When non-USD is active, show a caption with the equivalent 10 USD minimum and indicative rate. Button "Analyser mon budget".
+3. Validation result box (converted to chosen currency):
    - OK (success): "Budget valide" · "Frais estimés : 1,10 USD (1,1 % du budget)" · "Budget net : 98,90 USD" · "Risque : FAIBLE"
-   - Insufficient (error): "Budget insuffisant : minimum 10 USD."
+   - Insufficient (error): "Budget insuffisant : minimum 10 USD." (or `"Budget insuffisant : minimum 10 USD (≈ 9,20 EUR)."` for non-USD).
    - High fees (warning): "Frais élevés : 12 % du budget, risque ÉLEVÉ." (analysis continues)
+   - FX rate failure (warning): clear French message and automatic fallback to USD.
 4. Progress indicator during analysis, distinguishing "Chargement du modèle…" vs "Entraînement du modèle…" per asset.
-5. Results dashboard:
-   - "MEILLEURE OPPORTUNITÉ : SYMBOLE — Tendance : UP — Probabilité de hausse : xx % — Prix : xxx USD"
-   - "Vous pouvez acheter : x,xxxx parts (montant : xx USD)"
+5. Results dashboard (all monetary amounts shown in the chosen currency):
+   - "MEILLEURE OPPORTUNITÉ : SYMBOLE — Tendance : UP — Probabilité de hausse : xx % — Prix : xxx CCY"
+   - "Vous pouvez acheter : x,xxxx parts (montant : xx CCY)"
    - "Modèles : 8 réutilisés, 2 entraînés aujourd'hui · plus ancien entraîné le jj/mm/aaaa"
-   - Table "Classement des 10 actifs": # | Symbole | Tendance | Prob. hausse | Fiabilité modèle (accuracy, vs baseline) | Entraîné le
+   - Table "Classement des 10 actifs": # | Symbole | Nom | Prix | Tendance | Prob. hausse | Fiabilité modèle (accuracy, vs baseline) | Entraîné le
    - Button "Réentraîner les modèles"
-   - Plotly chart (EF14): price + SMA 10 + SMA 50 for the selected asset, with prediction overlay:
+   - Plotly chart (EF14, EF22): price + SMA 10 + SMA 50 converted to the chosen currency using daily historical FX rates aligned on date (forward-filling weekend gaps, falling back to latest rate with a caption if historical FX is unavailable), with prediction overlay:
      a green ▲ (UP) or red ▼ (DOWN) marker at the last data point with hover text showing
-     direction, probability of UP in %, last price, and model training date (French format);
+     direction, probability of UP in %, last price in the chosen currency, and model training date (French format);
      a shaded band covering the next 5 trading days (prediction horizon, RG6), green for UP /
      red for DOWN, with an "Horizon 5j · UP/DOWN" annotation. No invented future price line.
-     Caption: "La flèche indique la tendance prédite sur 5 jours, pas un prix. Prédiction
-     indicative, sans garantie."
+     Captions: "La flèche indique la tendance prédite sur 5 jours, pas un prix. Prédiction
+     indicative, sans garantie." and "La prédiction est calculée sur le prix en USD. Les montants
+     sont convertis pour l'affichage (taux indicatif)."
    - Footer disclaimer: "Avertissement : prédictions indicatives, sans garantie." and the section-7 paragraph below.
 6. If no asset is UP: "Aucune opportunité haussière cette semaine."
 
 Disclaimer text: *Cette application est un outil pédagogique. Les prédictions issues d'un modèle entraîné sur des données historiques ne garantissent aucun résultat futur et ne constituent pas un conseil en investissement. Réutiliser un modèle sauvegardé économise des ressources mais ne le rend pas plus fiable : son accuracy correspond à la date de son entraînement.*
 
 ## 10. Deliverables
-Source: `app.py`, `src/validator.py`, `src/finder.py`, `src/pipeline.py`, `src/model_store.py`, `requirements.txt`. Tests for `validator.py` and `model_store.py` (save→load, corrupt file, expired model, incompatible version, read-only folder). `models/` excluded from git. Report + demo comparing time of 1st vs 2nd analysis.
+Source: `app.py`, `src/validator.py`, `src/finder.py`, `src/currency.py`, `src/pipeline.py`, `src/model_store.py`, `requirements.txt`. Tests for `validator.py`, `model_store.py`, `finder.py`, `currency.py`, `pipeline.py`, and `app.py`. `models/` excluded from git. Report + demo comparing time of 1st vs 2nd analysis.
 
 ## 11. Risks and mitigations
 Aging model → 7-day expiry, date shown, forced retrain · Ephemeral host disk → automatic fallback to training · Corrupt/half-written file → atomic write + detect and retrain · scikit-learn upgrade → version in metadata · Malicious `.joblib` → folder not user-writable, no upload · Simultaneous sessions → atomic writes, last write wins · Reuse seen as reliability → dated metrics + disclaimer.
@@ -172,6 +180,7 @@ Aging model → 7-day expiry, date shown, forced retrain · Ephemeral host disk 
 ## 12. Coverage checklist (tick when implemented AND tested/verified)
 - [x] EF1 [x] EF2 [x] EF3 [x] EF4 [x] EF5 [x] EF6 [x] EF7 [x] EF8 [x] EF9 [x] EF10
 - [x] EF11 [x] EF12 [x] EF13 [x] EF14 [x] EF15 [x] EF16 [x] EF17 [x] EF18 [x] EF19
+- [x] EF20 [x] EF21 [x] EF22
 - [x] ENF1 [x] ENF2 [x] ENF3 [x] ENF4 [x] ENF5 [x] ENF6 [x] ENF7 [x] ENF8 [x] ENF9
 - [x] RG1 [x] RG2 [x] RG3 [x] RG4 [x] RG5 [x] RG6 [x] RG7 [x] RG8 [x] RG9 [x] RG10
-- [x] RG11 [x] RG12 [x] RG13 [x] RG14 [x] RG15
+- [x] RG11 [x] RG12 [x] RG13 [x] RG14 [x] RG15 [x] RG16 [x] RG17 [x] RG18

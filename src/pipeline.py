@@ -4,18 +4,20 @@ The ONLY module that talks to yfinance and to `model_store`.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score
 
-from src import model_store, validator
+from src import currency, model_store, validator
 from src.finder import Asset
 from src.validator import ValidationResult, compute_quantity
 
@@ -30,7 +32,8 @@ SMA_SHORT: int = 10
 SMA_LONG: int = 50
 RSI_PERIOD: int = 14
 VOL_WINDOW: int = 10
-CACHE_TTL_SECONDS: int = 3600        # Streamlit cache TTL for price histories (ENF1)
+CACHE_TTL_SECONDS: int = 3600        # Streamlit cache TTL for price histories & FX rates (ENF1, RG17)
+FX_LATEST_PERIOD: str = "5d"         # Short lookback for the latest FX close (handles weekends/holidays)
 
 # Order matters: stored in the metadata and checked at load time (RG11).
 FEATURE_COLUMNS: list[str] = ["sma_short", "sma_long", "rsi", "volatility", "ret_1", "ret_5"]
@@ -78,15 +81,8 @@ class Recommendation:
     ranking: list[AssetPrediction]
 
 
-@st.cache_data(ttl=CACHE_TTL_SECONDS)
-def fetch_history(symbol: str, period: str) -> pd.DataFrame:
-    """Download daily OHLCV history with yfinance (EF6, EF12).
-
-    - Wrap with `st.cache_data(ttl=CACHE_TTL_SECONDS)` (histories live only in the Streamlit cache).
-    - Return a DataFrame with a DatetimeIndex and columns Open, High, Low, Close, Volume
-      (flatten yfinance's MultiIndex columns if present; drop rows with NaN Close).
-    - Raise DataUnavailableError for network errors, empty data or too few rows.
-    """
+def _download_raw_history(symbol: str, period: str) -> pd.DataFrame:
+    """Download and normalize a yfinance history DataFrame with a DatetimeIndex and Close column."""
     try:
         ticker = yf.Ticker(symbol)
         df = ticker.history(period=period)
@@ -114,7 +110,26 @@ def fetch_history(symbol: str, period: str) -> pd.DataFrame:
     if close_col is None:
         raise DataUnavailableError(f"Missing 'Close' column for {symbol}")
 
-    df = df.dropna(subset=[close_col])
+    if close_col != "Close":
+        df = df.rename(columns={close_col: "Close"})
+
+    df = df.dropna(subset=["Close"])
+    if df.empty:
+        raise DataUnavailableError(f"No history data returned for {symbol} (period={period})")
+
+    return df
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def fetch_history(symbol: str, period: str) -> pd.DataFrame:
+    """Download daily OHLCV history with yfinance (EF6, EF12).
+
+    - Wrap with `st.cache_data(ttl=CACHE_TTL_SECONDS)` (histories live only in the Streamlit cache).
+    - Return a DataFrame with a DatetimeIndex and columns Open, High, Low, Close, Volume
+      (flatten yfinance's MultiIndex columns if present; drop rows with NaN Close).
+    - Raise DataUnavailableError for network errors, empty data or too few rows.
+    """
+    df = _download_raw_history(symbol, period)
 
     required_cols = ["Open", "High", "Low", "Close", "Volume"]
     available_cols = [col for col in required_cols if col in df.columns]
@@ -126,6 +141,63 @@ def fetch_history(symbol: str, period: str) -> pd.DataFrame:
         )
 
     return df
+
+
+def _download_fx_series(ccy: str, period: str) -> pd.Series:
+    """Download and validate a positive, finite daily FX close Series for ``USD<CCY>=X``."""
+    code = ccy.strip().upper()
+    if code not in currency.SUPPORTED_CURRENCIES:
+        raise DataUnavailableError(f"Devise non supportée : {ccy}")
+
+    ticker_symbol = currency.fx_ticker(code)
+    df = _download_raw_history(ticker_symbol, period)
+    close = pd.to_numeric(df["Close"], errors="coerce").dropna().astype(float)
+
+    if close.empty:
+        raise DataUnavailableError(f"No history data returned for {ticker_symbol} (period={period})")
+
+    vals = close.to_numpy(dtype=float)
+    if not np.isfinite(vals).all() or (vals <= 0.0).any():
+        raise DataUnavailableError(f"Invalid FX rate values returned for {ticker_symbol}")
+
+    return close
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def fetch_fx_rate(ccy: str) -> float:
+    """Return the latest ``USD<CCY>=X`` rate (units of CCY per 1 USD), cached with TTL (RG17).
+
+    Returns 1.0 immediately for USD with no network call.
+    Raises DataUnavailableError if the currency is unsupported or data cannot be obtained.
+    """
+    code = ccy.strip().upper()
+    if code not in currency.SUPPORTED_CURRENCIES:
+        raise DataUnavailableError(f"Devise non supportée : {ccy}")
+    if code == currency.BASE_CURRENCY:
+        return 1.0
+
+    close = _download_fx_series(code, FX_LATEST_PERIOD)
+    last_rate = float(close.iloc[-1])
+    if not math.isfinite(last_rate) or last_rate <= 0.0:
+        raise DataUnavailableError(f"Invalid latest FX rate for {code}: {last_rate}")
+    return last_rate
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def fetch_fx_history(ccy: str, period: str = RECENT_PERIOD) -> pd.Series:
+    """Return the daily historical ``USD<CCY>=X`` close Series, cached with TTL (EF22, RG17).
+
+    Returns a single-point 1.0 Series for USD with no network call.
+    Raises DataUnavailableError if the currency is unsupported or data cannot be obtained.
+    """
+    code = ccy.strip().upper()
+    if code not in currency.SUPPORTED_CURRENCIES:
+        raise DataUnavailableError(f"Devise non supportée : {ccy}")
+    if code == currency.BASE_CURRENCY:
+        today = pd.Timestamp.now("UTC").normalize().tz_localize(None)
+        return pd.Series([1.0], index=pd.DatetimeIndex([today]), dtype=float, name="Close")
+
+    return _download_fx_series(code, period)
 
 
 def build_features(df: pd.DataFrame, with_target: bool) -> pd.DataFrame:

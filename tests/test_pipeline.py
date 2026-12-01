@@ -552,3 +552,73 @@ def test_get_chart_data(monkeypatch, synthetic_prices):
     assert len(chart_df) == len(synthetic_prices) - (pipeline.SMA_LONG - 1)
 
 
+# --- Multi-currency FX fetching checks (OFFLINE via monkeypatch) -----------
+
+def test_fetch_fx_rate_usd_makes_no_network_call(monkeypatch):
+    """RG17: USD returns 1.0 immediately without calling yfinance."""
+    def fail_ticker(sym):
+        raise AssertionError(f"Unexpected yfinance call for {sym}")
+
+    monkeypatch.setattr(pipeline.yf, "Ticker", fail_ticker)
+    pipeline.fetch_fx_rate.clear()
+    pipeline.fetch_fx_history.clear()
+
+    assert pipeline.fetch_fx_rate("USD") == 1.0
+    hist = pipeline.fetch_fx_history("USD", "2y")
+    assert len(hist) == 1
+    assert float(hist.iloc[0]) == 1.0
+
+
+def test_fetch_fx_rate_and_history_success(monkeypatch):
+    """fetch_fx_rate and fetch_fx_history query USD<CCY>=X and return positive rates."""
+    requested_symbols: list[str] = []
+    dates = pd.date_range("2026-11-24", periods=3, freq="B")
+    fx_df = pd.DataFrame({"Close": [0.91, 0.92, 0.93]}, index=dates)
+
+    mock_ticker = MagicMock()
+    mock_ticker.history.return_value = fx_df
+
+    def spy_ticker(sym):
+        requested_symbols.append(sym)
+        return mock_ticker
+
+    monkeypatch.setattr(pipeline.yf, "Ticker", spy_ticker)
+    pipeline.fetch_fx_rate.clear()
+    pipeline.fetch_fx_history.clear()
+
+    rate = pipeline.fetch_fx_rate("EUR")
+    assert rate == pytest.approx(0.93)
+    hist = pipeline.fetch_fx_history("EUR", "2y")
+    assert len(hist) == 3
+    assert float(hist.iloc[0]) == pytest.approx(0.91)
+    assert requested_symbols == ["USDEUR=X", "USDEUR=X"]
+
+
+def test_fetch_fx_raises_data_unavailable_on_failure(monkeypatch):
+    """fetch_fx_rate and fetch_fx_history raise DataUnavailableError on network or empty failure."""
+    mock_ticker = MagicMock()
+    mock_ticker.history.side_effect = ConnectionError("No internet")
+    monkeypatch.setattr(pipeline.yf, "Ticker", lambda sym: mock_ticker)
+
+    pipeline.fetch_fx_rate.clear()
+    pipeline.fetch_fx_history.clear()
+
+    with pytest.raises(DataUnavailableError):
+        pipeline.fetch_fx_rate("EUR")
+    with pytest.raises(DataUnavailableError):
+        pipeline.fetch_fx_history("EUR", "2y")
+
+    # Empty DataFrame also raises DataUnavailableError
+    empty_ticker = MagicMock()
+    empty_ticker.history.return_value = pd.DataFrame()
+    monkeypatch.setattr(pipeline.yf, "Ticker", lambda sym: empty_ticker)
+    pipeline.fetch_fx_rate.clear()
+    pipeline.fetch_fx_history.clear()
+
+    with pytest.raises(DataUnavailableError):
+        pipeline.fetch_fx_rate("GBP")
+    with pytest.raises(DataUnavailableError):
+        pipeline.fetch_fx_history("GBP", "2y")
+
+
+
