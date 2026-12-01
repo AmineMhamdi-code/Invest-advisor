@@ -48,6 +48,11 @@ Actors: anonymous user · Yahoo Finance (yfinance, external) · filesystem folde
 | EF20 | Choose display currency from a fixed list (USD, EUR, GBP, CHF, CAD, JPY) | Desirable | app.py, currency.py |
 | EF21 | Enter budget in the chosen currency and convert to USD before validation | Desirable | app.py, currency.py |
 | EF22 | Display amounts, ranking prices, and chart in the chosen currency without retraining | Desirable | app.py, currency.py, pipeline.py |
+| EF23 | RSI panel under the price chart (shared x-axis, 30/70 thresholds, overbought/oversold shading) | Optional | charts.py, pipeline.py, app.py |
+| EF24 | Test-period shading on the price chart (`Période de test`) with training date and stored accuracy vs baseline | Desirable | charts.py, pipeline.py, app.py |
+| EF25 | Toggleable past-prediction markers vs reality over the test period with recomputed hit rate | Desirable | charts.py, pipeline.py, app.py |
+| EF26 | Horizontal probability gauge (`prob_up` 0–100 %, 50 % mark, plain-language signal strength label) | Desirable | charts.py, app.py |
+| EF27 | Multi-asset base-100 comparison tab with window selector (1 / 3 / 6 months), highlighting best/selected assets | Optional | charts.py, pipeline.py, app.py |
 
 ## 4. Non-functional requirements
 - **ENF1 Persistence limited to models**: no DB, no account, no user data. Only models + metadata written to `models/`. Budget/choice/results in `st.session_state`; price histories in a Streamlit cache with limited TTL.
@@ -82,11 +87,12 @@ Hosting constraint: persistence assumes a disk surviving restarts. On ephemeral 
 - **RG16 USD-only ML & validation**: models, features, targets, predictions, the 10 USD minimum, and fixed fees are always computed in USD; changing currency never retrains models or re-downloads asset histories.
 - **RG17 FX rate sourcing & fallback**: FX rates (`USD<CCY>=X`) are fetched only via yfinance in `pipeline.py` and cached with `st.cache_data` (TTL = 1 hour). If a rate is unavailable, show a clear French message and fall back to USD without crashing.
 - **RG18 Display-only conversion**: currency selection lives only in `st.session_state`; conversions are applied strictly at input/display time and are never written to disk.
+- **RG19 Out-of-sample markers only**: past-prediction markers and hit-rate stats are computed strictly on out-of-sample rows (`date >= test_start_date` with a known target, excluding the last 5 days and all training rows). Legacy models without `test_start_date` remain valid (RG11) and show a hint inviting the user to retrain.
 
 ## 6. Architecture
 ```
 Utilisateur → app.py (Streamlit)
-app.py → validator.py, finder.py, currency.py, pipeline.py
+app.py → validator.py, finder.py, currency.py, charts.py, pipeline.py
 pipeline.py → yfinance (external)   and   → model_store.py → models/ (disk)
 RAM: st.session_state + Streamlit data cache
 ```
@@ -110,7 +116,7 @@ Only `pipeline.py` talks to the external API and to `model_store.py`; only `mode
 - Retrain models: all models in the list retrained and replaced. If network fails → old models kept.
 
 ## 7. Data model
-Dataclasses (session lifetime): `UserInput(asset_type, budget_usd)`, `ValidationResult(is_valid, fees_usd, fees_pct, net_budget, risk_level, message)`, `Asset(symbol, name, asset_type, fractional)`, `AssetPrediction(asset, direction, prob_up, last_price, model_accuracy, baseline_accuracy, trained_at, from_cache)`, `Recommendation(best, quantity, amount_invested, ranking)`.
+Dataclasses (session lifetime): `UserInput(asset_type, budget_usd)`, `ValidationResult(is_valid, fees_usd, fees_pct, net_budget, risk_level, message)`, `Asset(symbol, name, asset_type, fractional)`, `AssetPrediction(asset, direction, prob_up, last_price, model_accuracy, baseline_accuracy, trained_at, from_cache, save_failed, test_start_date, data_end_date, model)`, `TestPeriodStats(n_days, n_correct, hit_rate, baseline_up)`, `Recommendation(best, quantity, amount_invested, ranking)`.
 DataFrames: `PriceHistory` (date, open, high, low, close, volume — cached with TTL), `FeatureTable` (sma_short, sma_long, rsi, volatility, ret_1, ret_5, target — computed on the fly).
 Persistent: `TrainedModel` = `models/SYMBOL.joblib` (sklearn model) + `models/SYMBOL.json` (metadata), e.g.:
 ```json
@@ -122,7 +128,8 @@ Persistent: `TrainedModel` = `models/SYMBOL.joblib` (sklearn model) + `models/SY
   "features": ["sma_short", "sma_long", "rsi", "volatility", "ret_1", "ret_5"],
   "accuracy": 0.54,
   "baseline": 0.52,
-  "random_state": 42
+  "random_state": 42,
+  "test_start_date": "2025-11-28"
 }
 ```
 
@@ -158,21 +165,22 @@ Notes:
    - "Modèles : 8 réutilisés, 2 entraînés aujourd'hui · plus ancien entraîné le jj/mm/aaaa"
    - Table "Classement des 10 actifs": # | Symbole | Nom | Prix | Tendance | Prob. hausse | Fiabilité modèle (accuracy, vs baseline) | Entraîné le
    - Button "Réentraîner les modèles"
-   - Plotly chart (EF14, EF22): price + SMA 10 + SMA 50 converted to the chosen currency using daily historical FX rates aligned on date (forward-filling weekend gaps, falling back to latest rate with a caption if historical FX is unavailable), with prediction overlay:
-     a green ▲ (UP) or red ▼ (DOWN) marker at the last data point with hover text showing
-     direction, probability of UP in %, last price in the chosen currency, and model training date (French format);
-     a shaded band covering the next 5 trading days (prediction horizon, RG6), green for UP /
-     red for DOWN, with an "Horizon 5j · UP/DOWN" annotation. No invented future price line.
-     Captions: "La flèche indique la tendance prédite sur 5 jours, pas un prix. Prédiction
-     indicative, sans garantie." and "La prédiction est calculée sur le prix en USD. Les montants
-     sont convertis pour l'affichage (taux indicatif)."
+   - Two tabs (`st.tabs`) inside the same page (changing asset, window, or toggles never retrains or re-runs analysis):
+     - **Tab 1 ("Graphique du prix, RSI et prédictions")**:
+       - Asset selector, horizontal probability gauge (`EF26`) with 50 % mark and signal strength label (`"Signal faible (proche du hasard)"` vs `"Signal plus marqué"`), training date and stored accuracy vs baseline (`RG14`), out-of-sample hit-rate summary (`"X bonnes prédictions sur N jours de test (Y %) · toujours UP : Z %"`), and checkbox `"Afficher les prédictions passées"` (`EF25`). Legacy models without `test_start_date` display `"Réentraînez le modèle pour afficher la zone de test et les prédictions passées."`.
+       - Synchronised Plotly figure (`EF14`, `EF22`, `EF23`, `EF24`, `EF25`):
+         - Price + SMA 10 + SMA 50 converted to the chosen currency, shaded `"Période de test"` zone (`[test_start_date, data_end_date]`) with hover explanation, toggleable green/red out-of-sample markers (strictly `date >= test_start_date` with known target, `RG19`), latest ▲/▼ marker and 5-day horizon band (`"Horizon 5j · UP/DOWN"`, no invented future price line).
+         - Shared x-axis RSI(14) panel below with horizontal lines at 30 and 70 and overbought/oversold shading.
+         - Captions: prediction horizon, USD-calculation/conversion note, RSI explanation, and past-performance disclaimer.
+     - **Tab 2 ("Comparaison des actifs (Base 100)")** (`EF27`):
+       - Window selector (`1 mois` / `3 mois` / `6 mois`), base-100 lines for all available assets highlighting the best opportunity and currently selected asset, missing assets listed in a notice, and caption `"Performance passée rebasée à 100, indicative."`.
    - Footer disclaimer: "Avertissement : prédictions indicatives, sans garantie." and the section-7 paragraph below.
 6. If no asset is UP: "Aucune opportunité haussière cette semaine."
 
 Disclaimer text: *Cette application est un outil pédagogique. Les prédictions issues d'un modèle entraîné sur des données historiques ne garantissent aucun résultat futur et ne constituent pas un conseil en investissement. Réutiliser un modèle sauvegardé économise des ressources mais ne le rend pas plus fiable : son accuracy correspond à la date de son entraînement.*
 
 ## 10. Deliverables
-Source: `app.py`, `src/validator.py`, `src/finder.py`, `src/currency.py`, `src/pipeline.py`, `src/model_store.py`, `requirements.txt`. Tests for `validator.py`, `model_store.py`, `finder.py`, `currency.py`, `pipeline.py`, and `app.py`. `models/` excluded from git. Report + demo comparing time of 1st vs 2nd analysis.
+Source: `app.py`, `src/validator.py`, `src/finder.py`, `src/currency.py`, `src/charts.py`, `src/pipeline.py`, `src/model_store.py`, `requirements.txt`. Tests for `validator.py`, `model_store.py`, `finder.py`, `currency.py`, `charts.py`, `pipeline.py`, and `app.py`. `models/` excluded from git. Report + demo comparing time of 1st vs 2nd analysis.
 
 ## 11. Risks and mitigations
 Aging model → 7-day expiry, date shown, forced retrain · Ephemeral host disk → automatic fallback to training · Corrupt/half-written file → atomic write + detect and retrain · scikit-learn upgrade → version in metadata · Malicious `.joblib` → folder not user-writable, no upload · Simultaneous sessions → atomic writes, last write wins · Reuse seen as reliability → dated metrics + disclaimer.
@@ -180,7 +188,7 @@ Aging model → 7-day expiry, date shown, forced retrain · Ephemeral host disk 
 ## 12. Coverage checklist (tick when implemented AND tested/verified)
 - [x] EF1 [x] EF2 [x] EF3 [x] EF4 [x] EF5 [x] EF6 [x] EF7 [x] EF8 [x] EF9 [x] EF10
 - [x] EF11 [x] EF12 [x] EF13 [x] EF14 [x] EF15 [x] EF16 [x] EF17 [x] EF18 [x] EF19
-- [x] EF20 [x] EF21 [x] EF22
+- [x] EF20 [x] EF21 [x] EF22 [x] EF23 [x] EF24 [x] EF25 [x] EF26 [x] EF27
 - [x] ENF1 [x] ENF2 [x] ENF3 [x] ENF4 [x] ENF5 [x] ENF6 [x] ENF7 [x] ENF8 [x] ENF9
 - [x] RG1 [x] RG2 [x] RG3 [x] RG4 [x] RG5 [x] RG6 [x] RG7 [x] RG8 [x] RG9 [x] RG10
-- [x] RG11 [x] RG12 [x] RG13 [x] RG14 [x] RG15 [x] RG16 [x] RG17 [x] RG18
+- [x] RG11 [x] RG12 [x] RG13 [x] RG14 [x] RG15 [x] RG16 [x] RG17 [x] RG18 [x] RG19

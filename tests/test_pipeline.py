@@ -621,4 +621,125 @@ def test_fetch_fx_raises_data_unavailable_on_failure(monkeypatch):
         pipeline.fetch_fx_history("GBP", "2y")
 
 
+# --- Chart data, chronological split, and comparison tests (OFFLINE) --------
+
+def test_train_test_start_date_matches_chronological_split(synthetic_prices):
+    """train() returns test_start_date equal to the first row of chronological_split()."""
+    feat_df = build_features(synthetic_prices, with_target=True)
+    _, test_df = pipeline.chronological_split(feat_df)
+    _, metrics = train(feat_df)
+
+    expected_date = test_df.index[0].strftime("%Y-%m-%d")
+    assert metrics["test_start_date"] == expected_date
+
+
+def test_get_chart_data_out_of_sample_and_hit_rate(monkeypatch, tmp_path, synthetic_prices):
+    """get_chart_data marks only out-of-sample rows >= test_start_date, excludes last 5 rows, and matches train accuracy."""
+    asset = Asset(symbol="AAPL", name="Apple", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    pred = get_or_train(asset, models_dir=tmp_path)
+    assert pred.test_start_date != ""
+    assert pred.data_end_date == synthetic_prices.index[-1].strftime("%Y-%m-%d")
+
+    chart_df = pipeline.get_chart_data(pred, models_dir=tmp_path)
+    expected_cols = {
+        "close", "sma_short", "sma_long", "rsi",
+        "in_test", "proba_up", "predicted", "actual", "correct",
+    }
+    assert expected_cols.issubset(chart_df.columns)
+
+    # No predictions/actual/correct before test_start_date
+    before_test = chart_df.loc[chart_df.index < pd.Timestamp(pred.test_start_date)]
+    assert not before_test["in_test"].any()
+    assert before_test["proba_up"].isna().all()
+    assert before_test["predicted"].isna().all()
+    assert before_test["actual"].isna().all()
+    assert before_test["correct"].isna().all()
+
+    # Last 5 rows have no target (excluded from predicted/actual/correct)
+    last_5 = chart_df.iloc[-pipeline.HORIZON_DAYS:]
+    assert last_5["predicted"].isna().all()
+    assert last_5["actual"].isna().all()
+    assert last_5["correct"].isna().all()
+
+    # Recomputed hit rate over test rows equals train() accuracy on the same data
+    stats = pipeline.compute_test_stats(chart_df)
+    assert stats.n_days > 0
+    assert stats.hit_rate == pytest.approx(pred.model_accuracy)
+    assert stats.baseline_up == pytest.approx(pred.baseline_accuracy)
+
+
+def test_get_chart_data_missing_test_start_date_degrades_gracefully(monkeypatch, synthetic_prices):
+    """Legacy AssetPrediction without test_start_date still returns prices/RSI without crashing."""
+    asset = Asset(symbol="OLD", name="Old Model", asset_type="stocks", fractional=False)
+    monkeypatch.setattr(pipeline, "fetch_history", lambda sym, per: synthetic_prices)
+
+    legacy_pred = AssetPrediction(
+        asset=asset,
+        direction="UP",
+        prob_up=0.60,
+        last_price=100.0,
+        model_accuracy=0.55,
+        baseline_accuracy=0.52,
+        trained_at=datetime.now(timezone.utc),
+        from_cache=True,
+        test_start_date="",
+    )
+    chart_df = pipeline.get_chart_data(legacy_pred)
+    assert not chart_df.empty
+    assert "rsi" in chart_df.columns
+    assert not chart_df["in_test"].any()
+    assert chart_df["correct"].isna().all()
+
+
+def test_get_comparison_data_skips_missing_assets(monkeypatch, synthetic_prices):
+    """get_comparison_data slices window closes and skips assets raising DataUnavailableError."""
+    a_ok = Asset(symbol="AAPL", name="Apple", asset_type="stocks", fractional=False)
+    a_bad = Asset(symbol="FAIL", name="Failing", asset_type="stocks", fractional=False)
+
+    def mock_fetch(symbol: str, period: str) -> pd.DataFrame:
+        if symbol == "FAIL":
+            raise DataUnavailableError("No data")
+        return synthetic_prices
+
+    monkeypatch.setattr(pipeline, "fetch_history", mock_fetch)
+
+    closes_1m, skipped_1m = pipeline.get_comparison_data([a_ok, a_bad], period="1 mois")
+    closes_6m, skipped_6m = pipeline.get_comparison_data([a_ok, a_bad], period="6 mois")
+
+    assert list(closes_1m.columns) == ["AAPL"]
+    assert len(skipped_1m) == 1 and skipped_1m[0][0] == a_bad
+    assert len(skipped_6m) == 1 and skipped_6m[0][0] == a_bad
+    assert 0 < len(closes_1m) < len(closes_6m)
+
+
+def test_legacy_model_json_without_test_start_date_still_loads(tmp_path):
+    """Backward compatibility: old .json without test_start_date loads with default ''."""
+    import json
+    from sklearn.dummy import DummyClassifier
+    from src import model_store
+
+    meta_dict = {
+        "symbol": "LEGACY",
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "data_end_date": "2026-11-28",
+        "sklearn_version": model_store.current_sklearn_version(),
+        "features": list(FEATURE_COLUMNS),
+        "accuracy": 0.54,
+        "baseline": 0.52,
+        "random_state": 42,
+    }
+    model = DummyClassifier()
+    model_store.save("LEGACY", model, model_store.ModelMeta.from_dict(meta_dict), models_dir=tmp_path)
+    # Overwrite JSON without test_start_date to mimic legacy disk file
+    (tmp_path / "LEGACY.json").write_text(json.dumps(meta_dict), encoding="utf-8")
+
+    loaded = model_store.load("LEGACY", models_dir=tmp_path)
+    assert loaded is not None
+    _, loaded_meta = loaded
+    assert loaded_meta.test_start_date == ""
+    assert model_store.is_valid(loaded_meta, FEATURE_COLUMNS, MODEL_MAX_AGE_DAYS) is True
+
+
 

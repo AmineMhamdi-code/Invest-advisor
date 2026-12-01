@@ -41,6 +41,7 @@ class ModelMeta:
 
     trained_at: ISO-8601 string, timezone-aware UTC (e.g. "2026-11-29T10:00:00+00:00").
     data_end_date: last date of the training data, "YYYY-MM-DD".
+    test_start_date: first date of the chronological test split, "YYYY-MM-DD" ("" for legacy files).
     """
 
     symbol: str
@@ -51,6 +52,7 @@ class ModelMeta:
     accuracy: float = 0.0
     baseline: float = 0.0
     random_state: int = 42
+    test_start_date: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dict."""
@@ -59,7 +61,10 @@ class ModelMeta:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ModelMeta":
         """Build from a dict; raises (KeyError/TypeError/ValueError) if malformed."""
-        return cls(**data)
+        cleaned = dict(data)
+        if cleaned.get("test_start_date") is None and "test_start_date" in cleaned:
+            cleaned["test_start_date"] = ""
+        return cls(**cleaned)
 
 
 def current_sklearn_version() -> str:

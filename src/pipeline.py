@@ -34,6 +34,14 @@ RSI_PERIOD: int = 14
 VOL_WINDOW: int = 10
 CACHE_TTL_SECONDS: int = 3600        # Streamlit cache TTL for price histories & FX rates (ENF1, RG17)
 FX_LATEST_PERIOD: str = "5d"         # Short lookback for the latest FX close (handles weekends/holidays)
+COMPARISON_PERIODS: dict[str, int] = {
+    "1 mois": 1,
+    "3 mois": 3,
+    "6 mois": 6,
+    "1mo": 1,
+    "3mo": 3,
+    "6mo": 6,
+}
 
 # Order matters: stored in the metadata and checked at load time (RG11).
 FEATURE_COLUMNS: list[str] = ["sma_short", "sma_long", "rsi", "volatility", "ret_1", "ret_5"]
@@ -59,6 +67,19 @@ class AssetPrediction:
     trained_at: datetime
     from_cache: bool            # True = model reused from disk, False = newly trained
     save_failed: bool = False   # True if models/ was not writable (RG15)
+    test_start_date: str = ""   # First YYYY-MM-DD date of the chronological test split
+    data_end_date: str = ""     # Last YYYY-MM-DD date of the training history
+    model: Any = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class TestPeriodStats:
+    """Out-of-sample evaluation summary computed over the test period."""
+
+    n_days: int
+    n_correct: int
+    hit_rate: float
+    baseline_up: float
 
 
 @dataclass
@@ -200,6 +221,31 @@ def fetch_fx_history(ccy: str, period: str = RECENT_PERIOD) -> pd.Series:
     return _download_fx_series(code, period)
 
 
+def _format_date(dt: Any) -> str:
+    """Format a timestamp/date-like value as YYYY-MM-DD."""
+    if hasattr(dt, "strftime"):
+        return dt.strftime("%Y-%m-%d")
+    return str(dt)[:10]
+
+
+def _compute_sma_and_rsi(close: pd.Series) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Compute price-level SMA_SHORT, SMA_LONG, and Wilder RSI(RSI_PERIOD) from Close."""
+    sma_short_price = close.rolling(window=SMA_SHORT).mean()
+    sma_long_price = close.rolling(window=SMA_LONG).mean()
+
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / RSI_PERIOD, min_periods=RSI_PERIOD).mean()
+    avg_loss = loss.ewm(alpha=1.0 / RSI_PERIOD, min_periods=RSI_PERIOD).mean()
+    total = avg_gain + avg_loss
+    rsi = pd.Series(50.0, index=close.index, dtype=float)
+    mask = total > 0.0
+    rsi[mask] = 100.0 * (avg_gain[mask] / total[mask])
+    rsi[avg_gain.isna() | avg_loss.isna()] = float("nan")
+    return sma_short_price, sma_long_price, rsi
+
+
 def build_features(df: pd.DataFrame, with_target: bool) -> pd.DataFrame:
     """Compute FEATURE_COLUMNS from a price DataFrame (EF7); same code for training and prediction.
 
@@ -220,21 +266,10 @@ def build_features(df: pd.DataFrame, with_target: bool) -> pd.DataFrame:
 
     close = df[close_col].astype(float)
 
-    # 1. Moving average ratios: close / SMA - 1
-    sma_short = (close / close.rolling(window=SMA_SHORT).mean()) - 1.0
-    sma_long = (close / close.rolling(window=SMA_LONG).mean()) - 1.0
-
-    # 2. RSI with Wilder's exponential moving average
-    delta = close.diff()
-    gain = delta.clip(lower=0.0)
-    loss = (-delta).clip(lower=0.0)
-    avg_gain = gain.ewm(alpha=1.0 / RSI_PERIOD, min_periods=RSI_PERIOD).mean()
-    avg_loss = loss.ewm(alpha=1.0 / RSI_PERIOD, min_periods=RSI_PERIOD).mean()
-    total = avg_gain + avg_loss
-    rsi = pd.Series(50.0, index=close.index, dtype=float)
-    mask = total > 0.0
-    rsi[mask] = 100.0 * (avg_gain[mask] / total[mask])
-    rsi[avg_gain.isna() | avg_loss.isna()] = float("nan")
+    # 1 & 2. Moving average ratios and Wilder RSI
+    sma_short_price, sma_long_price, rsi = _compute_sma_and_rsi(close)
+    sma_short = (close / sma_short_price) - 1.0
+    sma_long = (close / sma_long_price) - 1.0
 
     # 3. Volatility: rolling std of daily returns over VOL_WINDOW
     ret_daily = close.pct_change(1)
@@ -274,10 +309,20 @@ def build_features(df: pd.DataFrame, with_target: bool) -> pd.DataFrame:
         return feats[FEATURE_COLUMNS]
 
 
-def train(df: pd.DataFrame) -> tuple[Any, dict[str, float]]:
+def chronological_split(
+    df: pd.DataFrame,
+    train_fraction: float = TRAIN_FRACTION,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split a time-ordered DataFrame into (train_df, test_df) chronologically without shuffling (RG7)."""
+    split_idx = int(len(df) * train_fraction)
+    return df.iloc[:split_idx], df.iloc[split_idx:]
+
+
+def train(df: pd.DataFrame) -> tuple[Any, dict[str, Any]]:
     """Train a RandomForestClassifier(random_state=RANDOM_STATE) (EF8).
 
-    Chronological 80/20 split, NO shuffling (RG7). Returns (model, {"accuracy": ..., "baseline": ...})
+    Chronological 80/20 split, NO shuffling (RG7). Returns
+    ``(model, {"accuracy": ..., "baseline": ..., "test_start_date": ...})``
     where accuracy is measured on the test part and baseline = share of UP (1) in the test target.
     Raise DataUnavailableError if there are too few rows to train/test.
     """
@@ -287,9 +332,7 @@ def train(df: pd.DataFrame) -> tuple[Any, dict[str, float]]:
     if len(df) < 20:
         raise DataUnavailableError(f"Too few rows ({len(df)}) to train and evaluate model")
 
-    split_idx = int(len(df) * TRAIN_FRACTION)
-    train_df = df.iloc[:split_idx]
-    test_df = df.iloc[split_idx:]
+    train_df, test_df = chronological_split(df)
 
     if len(train_df) == 0 or len(test_df) == 0:
         raise DataUnavailableError("Split resulted in empty train or test set")
@@ -305,8 +348,13 @@ def train(df: pd.DataFrame) -> tuple[Any, dict[str, float]]:
     y_pred = model.predict(X_test)
     accuracy = float(accuracy_score(y_test, y_pred))
     baseline = float((y_test == 1).mean()) if len(y_test) > 0 else 0.0
+    test_start_date = _format_date(test_df.index[0])
 
-    return model, {"accuracy": accuracy, "baseline": baseline}
+    return model, {
+        "accuracy": accuracy,
+        "baseline": baseline,
+        "test_start_date": test_start_date,
+    }
 
 
 def predict(model: Any, df_recent: pd.DataFrame) -> tuple[str, float, float]:
@@ -369,6 +417,8 @@ def get_or_train(
     trained_at: datetime | None = None
     from_cache: bool = False
     save_failed: bool = False
+    test_start_date: str = ""
+    data_end_date: str = ""
 
     if not force:
         loaded = model_store.load(asset.symbol, models_dir=models_dir)
@@ -378,6 +428,8 @@ def get_or_train(
                 model = loaded_model
                 accuracy = meta.accuracy
                 baseline = meta.baseline
+                test_start_date = meta.test_start_date
+                data_end_date = meta.data_end_date
                 from_cache = True
                 try:
                     trained_at_dt = datetime.fromisoformat(meta.trained_at)
@@ -396,16 +448,13 @@ def get_or_train(
 
         df_train = fetch_history(asset.symbol, TRAIN_PERIOD)
         model, metrics = train(df_train)
-        accuracy = metrics["accuracy"]
-        baseline = metrics["baseline"]
+        accuracy = float(metrics["accuracy"])
+        baseline = float(metrics["baseline"])
+        test_start_date = str(metrics.get("test_start_date", ""))
         now_utc = datetime.now(timezone.utc)
         trained_at = now_utc
 
-        last_dt = df_train.index[-1]
-        if hasattr(last_dt, "strftime"):
-            data_end_date = last_dt.strftime("%Y-%m-%d")
-        else:
-            data_end_date = str(last_dt)[:10]
+        data_end_date = _format_date(df_train.index[-1])
 
         meta = model_store.ModelMeta(
             symbol=asset.symbol,
@@ -416,6 +465,7 @@ def get_or_train(
             accuracy=accuracy,
             baseline=baseline,
             random_state=RANDOM_STATE,
+            test_start_date=test_start_date,
         )
 
         saved = model_store.save(asset.symbol, model, meta, models_dir=models_dir)
@@ -441,6 +491,9 @@ def get_or_train(
         trained_at=trained_at,
         from_cache=from_cache,
         save_failed=save_failed,
+        test_start_date=test_start_date,
+        data_end_date=data_end_date,
+        model=model,
     )
 
 
@@ -520,27 +573,178 @@ def build_recommendation(report: PipelineReport, validation: ValidationResult) -
     )
 
 
-def get_chart_data(symbol: str, period: str = RECENT_PERIOD) -> pd.DataFrame:
-    """Return historical Close price and moving averages for plotting (EF14).
+def get_chart_data(
+    target: AssetPrediction | str,
+    period: str = RECENT_PERIOD,
+    models_dir: Path | None = None,
+) -> pd.DataFrame:
+    """Return historical indicators and out-of-sample test predictions for plotting.
 
-    Returns a DataFrame with columns 'Prix', 'SMA 10', 'SMA 50' indexed by Date.
+    When *target* is an ``AssetPrediction``: downloads ``TRAIN_PERIOD`` via the cached
+    ``fetch_history`` and returns columns ``close``, ``sma_short``, ``sma_long``, ``rsi``,
+    ``in_test``, ``proba_up``, ``predicted``, ``actual``, ``correct``. Only rows with
+    ``date >= test_start_date`` and a known target (last ``HORIZON_DAYS`` excluded) receive
+    out-of-sample predictions/evaluations using the saved model (never rows trained on).
+
+    When *target* is a ``str`` symbol (legacy call): returns ``Prix``, ``SMA 10``, ``SMA 50``
+    over *period*.
     """
-    df = fetch_history(symbol, period)
+    if isinstance(target, str):
+        df = fetch_history(target, period)
+        close_col = "Close" if "Close" in df.columns else ("close" if "close" in df.columns else None)
+        if close_col is None:
+            raise DataUnavailableError(f"Missing Close column for {target}")
+        close = df[close_col].astype(float)
+        sma_s, sma_l, _ = _compute_sma_and_rsi(close)
+        legacy_df = pd.DataFrame(
+            {
+                "Prix": close,
+                f"SMA {SMA_SHORT}": sma_s,
+                f"SMA {SMA_LONG}": sma_l,
+            },
+            index=df.index,
+        )
+        return legacy_df.dropna()
+
+    prediction = target
+    df = fetch_history(prediction.asset.symbol, TRAIN_PERIOD)
     close_col = "Close" if "Close" in df.columns else ("close" if "close" in df.columns else None)
     if close_col is None:
-        raise DataUnavailableError(f"Missing Close column for {symbol}")
+        raise DataUnavailableError(f"Missing Close column for {prediction.asset.symbol}")
 
     close = df[close_col].astype(float)
-    sma_s = close.rolling(window=SMA_SHORT).mean()
-    sma_l = close.rolling(window=SMA_LONG).mean()
+    sma_s, sma_l, rsi = _compute_sma_and_rsi(close)
 
     chart_df = pd.DataFrame(
         {
-            "Prix": close,
-            f"SMA {SMA_SHORT}": sma_s,
-            f"SMA {SMA_LONG}": sma_l,
+            "close": close,
+            "sma_short": sma_s,
+            "sma_long": sma_l,
+            "rsi": rsi,
         },
         index=df.index,
     )
-    return chart_df.dropna()
+    chart_df = chart_df.loc[chart_df["sma_long"].notna()].copy()
+    chart_df["in_test"] = False
+    chart_df["proba_up"] = np.nan
+    chart_df["predicted"] = pd.Series(pd.NA, index=chart_df.index, dtype="object")
+    chart_df["actual"] = pd.Series(pd.NA, index=chart_df.index, dtype="object")
+    chart_df["correct"] = pd.Series(pd.NA, index=chart_df.index, dtype="object")
+
+    if not prediction.test_start_date or chart_df.empty:
+        return chart_df
+
+    dates_str = pd.Series([_format_date(dt) for dt in chart_df.index], index=chart_df.index)
+    in_test_mask = dates_str >= prediction.test_start_date
+    if prediction.data_end_date:
+        in_test_mask = in_test_mask & (dates_str <= prediction.data_end_date)
+    chart_df["in_test"] = in_test_mask.astype(bool)
+
+    model = prediction.model
+    if model is None:
+        loaded = model_store.load(prediction.asset.symbol, models_dir=models_dir)
+        if loaded is not None:
+            model = loaded[0]
+
+    if model is None:
+        return chart_df
+
+    feats_with_target = build_features(df, with_target=True)
+    if feats_with_target.empty:
+        return chart_df
+
+    feat_dates = pd.Series(
+        [_format_date(dt) for dt in feats_with_target.index],
+        index=feats_with_target.index,
+    )
+    oos_mask = feat_dates >= prediction.test_start_date
+    oos_feats = feats_with_target.loc[oos_mask]
+    oos_feats = oos_feats.loc[oos_feats.index.isin(chart_df.index)]
+
+    if oos_feats.empty:
+        return chart_df
+
+    X_oos = oos_feats[FEATURE_COLUMNS]
+    classes = list(getattr(model, "classes_", [0, 1]))
+    probs = model.predict_proba(X_oos)
+    if 1 in classes:
+        prob_up_arr = probs[:, classes.index(1)].astype(float)
+    else:
+        prob_up_arr = np.zeros(len(X_oos), dtype=float)
+
+    pred_labels = model.predict(X_oos)
+    actual_labels = oos_feats["target"].astype(int).to_numpy()
+
+    pred_str = ["UP" if lbl == 1 else "DOWN" for lbl in pred_labels]
+    actual_str = ["UP" if lbl == 1 else "DOWN" for lbl in actual_labels]
+    correct_arr = [bool(p == a) for p, a in zip(pred_str, actual_str)]
+
+    chart_df.loc[oos_feats.index, "proba_up"] = prob_up_arr
+    chart_df.loc[oos_feats.index, "predicted"] = pred_str
+    chart_df.loc[oos_feats.index, "actual"] = actual_str
+    chart_df.loc[oos_feats.index, "correct"] = correct_arr
+    return chart_df
+
+
+def compute_test_stats(chart_df: pd.DataFrame) -> TestPeriodStats:
+    """Compute hit rate and UP baseline over evaluated out-of-sample rows in *chart_df*."""
+    if chart_df.empty or "correct" not in chart_df.columns or "actual" not in chart_df.columns:
+        return TestPeriodStats(n_days=0, n_correct=0, hit_rate=0.0, baseline_up=0.0)
+
+    eval_df = chart_df.loc[chart_df["correct"].notna() & chart_df["actual"].notna()]
+    if eval_df.empty:
+        return TestPeriodStats(n_days=0, n_correct=0, hit_rate=0.0, baseline_up=0.0)
+
+    n_days = len(eval_df)
+    n_correct = int(eval_df["correct"].astype(bool).sum())
+    n_up = int((eval_df["actual"] == "UP").sum())
+    return TestPeriodStats(
+        n_days=n_days,
+        n_correct=n_correct,
+        hit_rate=n_correct / n_days,
+        baseline_up=n_up / n_days,
+    )
+
+
+def get_comparison_data(
+    assets: list[Asset],
+    period: str = "3 mois",
+) -> tuple[pd.DataFrame, list[tuple[Asset, str]]]:
+    """Return closing prices for *assets* over *period* reusing cached histories.
+
+    Assets whose data cannot be obtained are skipped and returned in ``skipped`` without crashing.
+    """
+    months = COMPARISON_PERIODS.get(period, 3)
+    series_by_symbol: dict[str, pd.Series] = {}
+    skipped: list[tuple[Asset, str]] = []
+
+    for asset in assets:
+        try:
+            df = fetch_history(asset.symbol, RECENT_PERIOD)
+            close_col = "Close" if "Close" in df.columns else ("close" if "close" in df.columns else None)
+            if close_col is None:
+                raise DataUnavailableError(f"Missing Close column for {asset.symbol}")
+
+            close = df[close_col].astype(float).dropna()
+            if close.empty:
+                raise DataUnavailableError(f"No close prices for {asset.symbol}")
+
+            norm_idx = pd.DatetimeIndex(pd.to_datetime(close.index)).tz_localize(None).normalize()
+            close_norm = pd.Series(close.to_numpy(dtype=float), index=norm_idx).groupby(level=0).last().sort_index()
+            cutoff = close_norm.index[-1] - pd.DateOffset(months=months)
+            sliced = close_norm.loc[close_norm.index >= cutoff]
+            if sliced.empty:
+                raise DataUnavailableError(f"Empty window for {asset.symbol} ({period})")
+
+            series_by_symbol[asset.symbol] = sliced
+        except DataUnavailableError as exc:
+            skipped.append((asset, f"Données indisponibles : {exc}"))
+        except Exception as exc:
+            skipped.append((asset, f"Erreur lors du traitement : {exc}"))
+
+    if not series_by_symbol:
+        return pd.DataFrame(), skipped
+
+    closes_df = pd.DataFrame(series_by_symbol).sort_index().ffill().dropna(how="all")
+    return closes_df, skipped
 
